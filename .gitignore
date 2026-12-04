@@ -1,0 +1,70 @@
+# Build outputs
+build/
+build-hrx/
+out/
+dist/
+target/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+*.ninja
+*.ninja_deps
+*.ninja_log
+
+# Compiled binaries and libraries
+*.exe
+*.dll
+*.lib
+*.so
+*.so.*
+*.dylib
+*.obj
+*.o
+*.a
+*.pdb
+*.exp
+*.ilk
+
+# NPU / ML large binary artifacts and checkpoints
+*.q4nx
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+*.xclbin
+*.pdi
+*.elf
+models/
+weights/
+checkpoints/
+artifacts/
+
+# Cloned external reference repositories
+external/
+third_party/
+refs/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.log
+
+# Secrets and local environment overrides
+.env
+.env.*
