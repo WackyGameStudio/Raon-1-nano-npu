@@ -349,41 +349,61 @@ bool run_decode_gemv_unit_tests(
         }
     }
 
-    // Unified Q8_NPU lm_head (mode=2, 2-slot)
+    // Unified lm_head (Q8_NPU mode=2 or Q4_K mode=0)
     if (q4nx.has("lm_head.weight")) {
-        const raon::Q8NpuView w = q4nx.get_q8_npu("lm_head.weight");
-        npu_exec.prepare_q8_npu_weight(w);
-        std::vector<raon::bf16_t> x(w.cols);
-        std::vector<raon::bf16_t> y_cpu(w.rows);
-        std::vector<raon::bf16_t> y_npu(w.rows);
+        const std::string lm_quant = q4nx.metadata("lm_head_quant", "q8_0");
+        const bool is_q8 = (lm_quant == "q8_0");
+        raon::Q8NpuView w_q8{};
+        raon::Q4KView w_q4k{};
+        size_t rows = 0;
+        size_t cols = 0;
+        if (is_q8) {
+            w_q8 = q4nx.get_q8_npu("lm_head.weight");
+            npu_exec.prepare_q8_npu_weight(w_q8);
+            rows = w_q8.rows;
+            cols = w_q8.cols;
+        } else {
+            w_q4k = q4nx.get_q4k("lm_head.weight");
+            npu_exec.prepare_q4k_weight(w_q4k);
+            rows = w_q4k.rows;
+            cols = w_q4k.cols;
+        }
+        std::vector<raon::bf16_t> x(cols);
+        std::vector<raon::bf16_t> y_cpu(rows);
+        std::vector<raon::bf16_t> y_npu(rows);
 
         for (int trial = 0; trial < 4; ++trial) {
             double sq = 0.0;
-            std::vector<float> xf(w.cols);
-            for (size_t i = 0; i < w.cols; ++i) {
+            std::vector<float> xf(cols);
+            for (size_t i = 0; i < cols; ++i) {
                 xf[i] = dist(rng);
                 sq += static_cast<double>(xf[i]) * xf[i];
             }
-            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / w.cols) + 1e-6f);
-            for (size_t i = 0; i < w.cols; ++i) {
+            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / cols) + 1e-6f);
+            for (size_t i = 0; i < cols; ++i) {
                 x[i] = raon::f32_to_bf16_rne(xf[i] * inv_rms);
             }
 
             const auto tc0 = std::chrono::steady_clock::now();
-            cpu_exec.linear_q8_npu(x.data(), w, y_cpu.data(), 1);
+            if (is_q8) cpu_exec.linear_q8_npu(x.data(), w_q8, y_cpu.data(), 1);
+            else cpu_exec.linear_q4k(x.data(), w_q4k, y_cpu.data(), 1);
             const auto tc1 = std::chrono::steady_clock::now();
 
-            if (trial == 0) npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+            if (trial == 0) {
+                if (is_q8) npu_exec.linear_q8_npu(x.data(), w_q8, y_npu.data(), 1);
+                else npu_exec.linear_q4k(x.data(), w_q4k, y_npu.data(), 1);
+            }
             const auto tn0 = std::chrono::steady_clock::now();
-            npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+            if (is_q8) npu_exec.linear_q8_npu(x.data(), w_q8, y_npu.data(), 1);
+            else npu_exec.linear_q4k(x.data(), w_q4k, y_npu.data(), 1);
             const auto tn1 = std::chrono::steady_clock::now();
 
             const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
-            const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), w.rows);
-            const size_t arg_cpu = argmax_bf16(y_cpu.data(), w.rows);
-            const size_t arg_npu = argmax_bf16(y_npu.data(), w.rows);
-            std::cout << "  [NPU DECODE LM_HEAD trial=" << trial << "] cos=" << cos
+            const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), rows);
+            const size_t arg_cpu = argmax_bf16(y_cpu.data(), rows);
+            const size_t arg_npu = argmax_bf16(y_npu.data(), rows);
+            std::cout << "  [NPU DECODE LM_HEAD (" << lm_quant << ") trial=" << trial << "] cos=" << cos
                       << " argmax=" << arg_npu << " (cpu=" << arg_cpu << ")"
                       << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
             if (cos < 0.999 || arg_cpu != arg_npu) {

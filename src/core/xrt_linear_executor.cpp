@@ -960,9 +960,9 @@ struct XrtNpuLinearExecutor::Impl {
         }
         if (pool.game_mode() || parse_env_truthy(std::getenv("RAON_GAME_MODE"))) {
             // Game-coexistence mode: offload all Q4_K M=1 decode GEMVs to NPU to avoid CPU wakeups,
-            // and offload long-context MLA decode (>=4096) where NPU beats E-core CPU Shared-KV.
+            // and offload MLA decode (>=2048) where NPU beats E-core CPU Shared-KV (+9-11% measured).
             decode_gemv_min_bytes = 0;
-            mla_decode_min_kv = std::min<size_t>(mla_decode_min_kv, 4096);
+            mla_decode_min_kv = std::min<size_t>(mla_decode_min_kv, 2048);
         }
         if (const char* env_mla_dec = std::getenv("RAON_MLA_DECODE_NPU_MIN_KV")) {
             char* end = nullptr;
