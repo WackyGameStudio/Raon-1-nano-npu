@@ -43,11 +43,18 @@ public:
     /// Optional hook to pre-pack fused decode Gate+Up+Down MLP weights (`M = 1`).
     virtual void prepare_q4k_decode_mlp(const Q4KView& /*gate_up*/, const Q4KView& /*down*/) {}
 
-    /// True if single-dispatch fused decode MLP (`gate_up + SwiGLU + down`) is active.
+    /// True if fused M=1 decode MLP (`gate_up + SwiGLU + down`) is active.
     virtual bool supports_fused_decode_mlp() const noexcept { return false; }
+
+    /// True if unified M=2 micro-batch Q4_K decode GEMV (`mode 4 / 5`) is active.
+    virtual bool supports_m2_decode_gemv() const noexcept { return false; }
 
     /// Fused M=1 decode MLP: `y = down @ (silu(gate) * up)`.
     virtual void linear_q4k_decode_mlp(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y);
+
+    /// Fused M=2 decode MLP: `y[2, N] = down @ (silu(gate) * up)` for contiguous 2-token batch.
+    virtual void linear_q4k_decode_mlp_m2(
         const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y);
 
     /// True if custom NPU MLA prefill attention kernel is active.

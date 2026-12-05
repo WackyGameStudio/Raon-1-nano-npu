@@ -57,6 +57,8 @@ class ShardLoader:
 
 
 def _group_name(key: str) -> str:
+    if key.startswith("model.layers.24."):
+        return "mtp"
     if key == "lm_head.weight":
         return "lm_head"
     if key.startswith("model.embed_tokens."):
@@ -81,6 +83,8 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, default=Path("models/Raon-1-nano"))
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/Raon-1-nano-NPU2"))
     parser.add_argument("--lm-head-quant", choices=["q8_0", "q4_k"], default="q8_0")
+    parser.add_argument("--include-mtp", action="store_true", help="Pack model.layers.24.* MTP weights into Q4NX.")
+    parser.add_argument("--mtp-weights", type=Path, default=None, help="Path to mtp/model.safetensors.")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     args = parser.parse_args()
 
@@ -117,6 +121,52 @@ def main() -> int:
         q4nx[name] = tensor.contiguous().cpu()
 
     try:
+        def convert_mhc_site(get_fn, prefix_in: str, prefix_out: str) -> None:
+            phi = torch.cat(
+                [
+                    get_fn(prefix_in + "phi_pre"),
+                    get_fn(prefix_in + "phi_post"),
+                    get_fn(prefix_in + "res.phi_z"),
+                ],
+                dim=0,
+            )
+            phi_q, phi_s = quantize_q8_rowmajor(phi, device=device)
+            put(prefix_out + "phi", phi_q)
+            put(prefix_out + "phi.scale", phi_s)
+            for scalar_key in ("alpha_pre", "alpha_post", "b_pre", "b_post", "res.alpha_z", "res.b_z", "res.eta"):
+                put(prefix_out + scalar_key, get_fn(prefix_in + scalar_key).to(torch.float32))
+
+        def convert_mla_block(get_fn, sa_in: str, sa_out: str) -> None:
+            qkv_a_g_raw = torch.cat(
+                [
+                    get_fn(sa_in + "q_a_proj.weight"),
+                    get_fn(sa_in + "kv_a_proj_with_mqa.weight"),
+                    get_fn(sa_in + "g_proj.weight"),
+                ],
+                dim=0,
+            )
+            # Pad 5184 -> 5248 rows (64 zero rows) for 128-row tile alignment.
+            qkv_a_g = torch.nn.functional.pad(qkv_a_g_raw, (0, 0, 0, 64), value=0.0)
+            put(sa_out + "qkv_a_g_proj.weight", quantize_and_pack_q4k_npu(qkv_a_g, device=device))
+            put(sa_out + "q_b_proj.weight", quantize_and_pack_q4k_npu(get_fn(sa_in + "q_b_proj.weight"), device=device))
+
+            kv_b_w = get_fn(sa_in + "kv_b_proj.weight")
+            put(sa_out + "kv_b_proj.weight", quantize_and_pack_q4k_npu(kv_b_w, device=device))
+
+            kv_b_heads = kv_b_w.reshape(num_heads, qk_nope + v_dim, kv_lora)
+            w_uk = kv_b_heads[:, :qk_nope, :].contiguous()
+            w_uv = kv_b_heads[:, qk_nope:, :].contiguous()
+            w_uk_q, w_uk_s = quantize_q8_rowmajor(w_uk, device=device)
+            w_uv_q, w_uv_s = quantize_q8_rowmajor(w_uv, device=device)
+            put(sa_out + "w_uk", w_uk_q)
+            put(sa_out + "w_uk.scale", w_uk_s)
+            put(sa_out + "w_uv", w_uv_q)
+            put(sa_out + "w_uv.scale", w_uv_s)
+
+            put(sa_out + "o_proj.weight", quantize_and_pack_q4k_npu(get_fn(sa_in + "o_proj.weight"), device=device))
+            put(sa_out + "q_a_layernorm.weight", get_fn(sa_in + "q_a_layernorm.weight").to(torch.bfloat16))
+            put(sa_out + "kv_a_layernorm.weight", get_fn(sa_in + "kv_a_layernorm.weight").to(torch.bfloat16))
+
         # 1. Model-level tensors (derive lm_head directly from model.embed_tokens.weight)
         print("[1/4] Converting model-level embeddings, lm_head, and PLE table...")
         embed_w = loader.get("model.embed_tokens.weight")
@@ -177,20 +227,7 @@ def main() -> int:
 
             # Raon-mHC (2 sites per layer): fuse phi [17, 6144] -> Q8_0 row-major, keep scalars FP32
             for site in ("self_attn_raon_mhc", "mlp_raon_mhc"):
-                sp = f"{p}{site}."
-                phi = torch.cat(
-                    [
-                        loader.get(sp + "phi_pre"),
-                        loader.get(sp + "phi_post"),
-                        loader.get(sp + "res.phi_z"),
-                    ],
-                    dim=0,
-                )
-                phi_q, phi_s = quantize_q8_rowmajor(phi, device=device)
-                put(sp + "phi", phi_q)
-                put(sp + "phi.scale", phi_s)
-                for scalar_key in ("alpha_pre", "alpha_post", "b_pre", "b_post", "res.alpha_z", "res.b_z", "res.eta"):
-                    put(sp + scalar_key, loader.get(sp + scalar_key).to(torch.float32))
+                convert_mhc_site(loader.get, f"{p}{site}.", f"{p}{site}.")
 
             if L in rda_layers:
                 sa = p + "self_attn."
@@ -222,38 +259,40 @@ def main() -> int:
                 put(sa + "o_norm.weight", loader.get(sa + "o_norm.weight").to(torch.bfloat16))
 
             elif L in mla_layers:
-                sa = p + "self_attn."
-                qkv_a_g_raw = torch.cat(
-                    [
-                        loader.get(sa + "q_a_proj.weight"),
-                        loader.get(sa + "kv_a_proj_with_mqa.weight"),
-                        loader.get(sa + "g_proj.weight"),
-                    ],
-                    dim=0,
-                )
-                # Pad 5184 -> 5248 rows (64 zero rows) for 128-row tile alignment.
-                qkv_a_g = torch.nn.functional.pad(qkv_a_g_raw, (0, 0, 0, 64), value=0.0)
-                put(sa + "qkv_a_g_proj.weight", quantize_and_pack_q4k_npu(qkv_a_g, device=device))
-                put(sa + "q_b_proj.weight", quantize_and_pack_q4k_npu(loader.get(sa + "q_b_proj.weight"), device=device))
-
-                kv_b_w = loader.get(sa + "kv_b_proj.weight")
-                put(sa + "kv_b_proj.weight", quantize_and_pack_q4k_npu(kv_b_w, device=device))
-
-                kv_b_heads = kv_b_w.reshape(num_heads, qk_nope + v_dim, kv_lora)
-                w_uk = kv_b_heads[:, :qk_nope, :].contiguous()
-                w_uv = kv_b_heads[:, qk_nope:, :].contiguous()
-                w_uk_q, w_uk_s = quantize_q8_rowmajor(w_uk, device=device)
-                w_uv_q, w_uv_s = quantize_q8_rowmajor(w_uv, device=device)
-                put(sa + "w_uk", w_uk_q)
-                put(sa + "w_uk.scale", w_uk_s)
-                put(sa + "w_uv", w_uv_q)
-                put(sa + "w_uv.scale", w_uv_s)
-
-                put(sa + "o_proj.weight", quantize_and_pack_q4k_npu(loader.get(sa + "o_proj.weight"), device=device))
-                put(sa + "q_a_layernorm.weight", loader.get(sa + "q_a_layernorm.weight").to(torch.bfloat16))
-                put(sa + "kv_a_layernorm.weight", loader.get(sa + "kv_a_layernorm.weight").to(torch.bfloat16))
+                convert_mla_block(loader.get, p + "self_attn.", p + "self_attn.")
             else:
                 raise RuntimeError(f"Layer {L} is neither RDA nor MLA in config.json")
+
+        if args.include_mtp:
+            mtp_path = (args.mtp_weights or (model_dir / "mtp" / "model.safetensors")).resolve()
+            if not mtp_path.is_file():
+                raise FileNotFoundError(f"MTP weights not found: {mtp_path}")
+            print(f"[2b/4] Packing Raon1NanoMTP (model.layers.24) from {mtp_path}...")
+            with safe_open(str(mtp_path), framework="pt", device="cpu") as mtp_f:
+                def mtp_get(k: str) -> torch.Tensor:
+                    return mtp_f.get_tensor(k)
+
+                mp = f"model.layers.{num_layers}."
+                put(mp + "enorm.weight", mtp_get(mp + "enorm.weight").to(torch.bfloat16))
+                put(mp + "hnorm.weight", mtp_get(mp + "hnorm.weight").to(torch.bfloat16))
+                put(mp + "eh_proj.weight", quantize_and_pack_q4k_npu(mtp_get(mp + "eh_proj.weight"), device=device))
+                put(mp + "shared_head.norm.weight", mtp_get(mp + "shared_head.norm.weight").to(torch.bfloat16))
+                put(mp + "input_layernorm.weight", mtp_get(mp + "input_layernorm.weight").to(torch.bfloat16))
+                put(
+                    mp + "post_attention_layernorm.weight",
+                    mtp_get(mp + "post_attention_layernorm.weight").to(torch.bfloat16),
+                )
+                for site in ("self_attn_raon_mhc", "mlp_raon_mhc"):
+                    convert_mhc_site(mtp_get, f"{mp}{site}.", f"{mp}{site}.")
+                convert_mla_block(mtp_get, mp + "self_attn.", mp + "self_attn.")
+                mtp_gu = torch.cat(
+                    [mtp_get(mp + "mlp.gate_proj.weight"), mtp_get(mp + "mlp.up_proj.weight")], dim=0
+                )
+                put(mp + "mlp.gate_up_proj.weight", quantize_and_pack_q4k_npu(mtp_gu, device=device))
+                put(
+                    mp + "mlp.down_proj.weight",
+                    quantize_and_pack_q4k_npu(mtp_get(mp + "mlp.down_proj.weight"), device=device),
+                )
     finally:
         loader.close()
 
@@ -268,6 +307,7 @@ def main() -> int:
         "q4k_block_bytes": str(Q4K_BLOCK_BYTES),
         "q8_block_bytes": str(Q8_BLOCK_BYTES),
         "lm_head_quant": args.lm_head_quant,
+        "has_mtp": "1" if args.include_mtp else "0",
         "ple_table_scale_factor": str(ple_factor),
         "mla_in_pad_rows": "64",
     }

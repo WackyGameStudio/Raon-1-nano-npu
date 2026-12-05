@@ -21,7 +21,7 @@ def decode_gemv_top():
     Q4NX_COL_BLOCK_SIZE = 256
     MAX_K_DIM = 6144
     HEADER_BF16 = 32
-    X_BUF_SIZE = HEADER_BF16 + MAX_K_DIM  # 6176 bf16 units (12352 B, 64B-aligned x_data)
+    X_BUF_SIZE = HEADER_BF16 + 2 * MAX_K_DIM  # 12320 bf16 units (24640 B, holds M=1 or M=2 x)
 
     # One 32x256 Q4_K block = 4736 bytes = 2368 bf16 units.
     W_BLOCK_SIZE = 4736 // 2

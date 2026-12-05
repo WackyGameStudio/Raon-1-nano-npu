@@ -92,6 +92,7 @@ public:
     size_t max_mla_kv_window() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
     bool supports_fused_decode_mlp() const noexcept override;
+    bool supports_m2_decode_gemv() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
     NpuTimingStats npu_timing_stats() const noexcept override;
     void reset_npu_timing() noexcept override;
@@ -131,6 +132,9 @@ public:
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
 
     void linear_q4k_decode_mlp(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) override;
+
+    void linear_q4k_decode_mlp_m2(
         const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) override;
 
     void linear_q8_npu(

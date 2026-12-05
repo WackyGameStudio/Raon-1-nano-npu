@@ -96,6 +96,7 @@ public:
         double mlp_ms = 0.0;
         double ple_gate_ms = 0.0;
         double lm_head_ms = 0.0;
+        double mtp_ms = 0.0;
         NpuTimingStats npu;
     };
 
@@ -104,11 +105,30 @@ public:
     void reset_profile() noexcept;
     RaonProfileStats profile_stats() const noexcept;
 
+    struct SpeculationStats {
+        uint64_t cycles = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+    };
+
+    bool has_mtp() const noexcept { return has_mtp_; }
+    bool is_mtp_active() const noexcept { return has_mtp_ && mtp_enabled_ && !lm_head_is_q8_; }
+    void set_mtp_enabled(bool enable) noexcept { mtp_enabled_ = enable; spec_.valid = false; }
+    SpeculationStats speculation_stats() const noexcept { return spec_stats_; }
+    void reset_speculation_stats() noexcept { spec_stats_ = {}; }
+
     /// Prefill `tokens` and return pointer to BF16 logits (`vocab_size` elements) for the last token.
     const bf16_t* prefill(const int32_t* tokens, size_t count, const LayerTraceCallback& trace = nullptr);
 
     /// Decode one token and return pointer to BF16 logits (`vocab_size` elements).
     const bf16_t* forward(int32_t token, const LayerTraceCallback& trace = nullptr);
+
+    /// Run single-step MTP (layer 24) without touching target speculation state, returning argmax draft token
+    /// and optionally writing BF16 logits (`vocab_size` elements) to `out_logits`.
+    int32_t mtp_step_for_test(int32_t next_token, const bf16_t* prev_hidden_normed, bf16_t* out_logits = nullptr);
+
+    /// Pointer to latest normalized target hidden state (`hidden_size` BF16 elements).
+    const bf16_t* last_hidden_normed() const noexcept { return last_hidden_buf_.data(); }
 
     /// Save reversible state snapshot (19.27 MiB RDA+ShortConv + MLA seq_len) and return context length.
     int32_t checkpoint();
@@ -182,6 +202,24 @@ private:
         std::vector<float> conv_states;
         std::vector<float> rda_states;
         std::vector<int32_t> active_tokens;
+        std::vector<bf16_t> last_hidden;
+    };
+
+    struct MtpWeights {
+        Q4KView eh_proj;
+        BF16View enorm;
+        BF16View hnorm;
+        BF16View shared_head_norm;
+        LayerWeights block;
+    };
+
+    struct SpeculationState {
+        bool valid = false;
+        int32_t draft_token = 0;
+        std::vector<bf16_t> prev_hidden;
+        std::vector<bf16_t> shadow_hidden;
+        std::vector<bf16_t> shadow_stream;
+        std::vector<bf16_t> shadow_logits;
     };
 
     struct PrefillScratch {
@@ -246,6 +284,12 @@ private:
         const bf16_t* rda_in_proj,
         bf16_t* rda_out);
 
+    void run_rda_core_step_m2(
+        size_t layer_idx,
+        const bf16_t* branch_in_2,
+        const bf16_t* rda_in_proj_2,
+        bf16_t* rda_out_2);
+
     void run_rda_step(
         size_t layer_idx,
         const bf16_t* branch_in,
@@ -256,6 +300,13 @@ private:
         size_t ctx_pos,
         const bf16_t* mla_in_proj,
         bf16_t* q_lat_out);
+
+    void run_mla_attn_step_for_layer(
+        const LayerWeights& lw,
+        size_t kv_len,
+        const bf16_t* q_buf,
+        const bf16_t* g_raw,
+        bf16_t* ctx_out);
 
     void run_mla_attn_step(
         size_t layer_idx,
@@ -273,6 +324,22 @@ private:
         size_t layer_idx,
         const float* per_layer_vec,
         bf16_t* stream_bf16);
+
+    void compute_normed_hidden(const bf16_t* stream_bf16, bf16_t* out_normed);
+
+    void mtp_populate_kv_range(
+        const bf16_t* next_embeds,
+        const bf16_t* prev_hiddens,
+        size_t mtp_pos_start,
+        size_t count);
+
+    int32_t mtp_predict_next_token(
+        int32_t cur_token,
+        const bf16_t* prev_hidden_bf16,
+        size_t mtp_pos,
+        bf16_t* out_logits_opt = nullptr);
+
+    const bf16_t* step_2_tokens(int32_t tok0, int32_t tok1);
 
     void run_mhc_route_batch(
         const bf16_t* stream_batch,
@@ -411,6 +478,54 @@ private:
     std::vector<float> ple_gated_buf_;
     std::vector<float> ple_delta_raw_buf_;
     std::vector<bf16_t> ple_delta_bf16_buf_;
+
+    // MTP (layer 24) + M=2 internal 1-token lookahead state
+    bool has_mtp_ = false;
+    bool mtp_enabled_ = true;
+    MtpWeights mtp_;
+    std::vector<float> conv_states_shadow_;
+    std::vector<float> rda_states_shadow_;
+    std::vector<bf16_t> last_hidden_buf_;
+    SpeculationState spec_;
+    SpeculationStats spec_stats_{};
+    std::vector<bf16_t> mtp_logits_buf_;
+    std::vector<bf16_t> mtp_embed_buf_;
+    std::vector<bf16_t> mtp_eh_in_buf_;
+    std::vector<bf16_t> mtp_stream_buf_;
+    std::vector<bf16_t> mtp_stream_next_buf_;
+
+    // M=2 decode scratch buffers (2 tokens contiguous per tensor)
+    std::vector<bf16_t> m2_embed_buf_;
+    std::vector<bf16_t> m2_ple_proj_buf_;
+    std::vector<float> m2_ple_per_layer_buf_;
+    std::vector<bf16_t> m2_stream_buf_;
+    std::vector<bf16_t> m2_stream_next_buf_;
+    std::vector<bf16_t> m2_branch_in_buf_;
+    std::vector<bf16_t> m2_branch_out_buf_;
+    std::vector<bf16_t> m2_rda_in_proj_buf_;
+    std::vector<bf16_t> m2_rda_out_buf_;
+    std::vector<bf16_t> m2_mla_in_proj_buf_;
+    std::vector<bf16_t> m2_mla_q_lat_buf_;
+    std::vector<bf16_t> m2_mla_q_buf_;
+    std::vector<bf16_t> m2_mla_ctx_buf_;
+    std::vector<bf16_t> m2_mlp_gate_up_buf_;
+    std::vector<bf16_t> m2_mlp_act_buf_;
+    std::vector<bf16_t> m2_normed_buf_;
+    std::vector<bf16_t> m2_logits_buf_;
+    std::vector<float> m2_mla_attn_lat_buf_;
+    std::vector<bf16_t> m2_mla_q_abs_buf_;
+    std::vector<float> m2_mhc_flat_buf_;
+    std::vector<float> m2_mhc_phi_buf_;
+    std::vector<float> m2_rda_fa_buf_;
+    std::vector<float> m2_rda_decay_buf_;
+    std::vector<float> m2_rda_bw_buf_;
+    std::vector<bf16_t> mtp_kv_eh_buf_;
+    std::vector<bf16_t> mtp_kv_hidden_buf_;
+    std::vector<bf16_t> mtp_kv_stream_buf_;
+    std::vector<bf16_t> mtp_kv_branch_buf_;
+    std::vector<bf16_t> mtp_kv_mla_in_buf_;
+    std::vector<float> mtp_kv_mhc_flat_;
+    std::vector<float> mtp_kv_mhc_phi_;
 
     bool use_wy_rda_ = true;
     bool use_unabsorbed_mla_ = true;

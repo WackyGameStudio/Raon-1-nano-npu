@@ -349,6 +349,75 @@ bool run_decode_gemv_unit_tests(
         }
     }
 
+    // Unified M=2 Micro-Batch GEMV (mode=4) + Fused M=2 Decode MLP (mode=5 -> mode=4)
+    if (npu_exec.supports_m2_decode_gemv()) {
+        for (const auto& c : cases) {
+            std::vector<raon::bf16_t> x2(2 * c.view.cols);
+            for (auto& v : x2) v = raon::f32_to_bf16_rne(dist(rng));
+            std::vector<raon::bf16_t> y_cpu2(2 * c.view.rows);
+            std::vector<raon::bf16_t> y_npu2(2 * c.view.rows);
+
+            for (int i = 0; i < kWarmup; ++i) cpu_exec.linear_q4k(x2.data(), c.view, y_cpu2.data(), 2);
+            const auto tc0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) cpu_exec.linear_q4k(x2.data(), c.view, y_cpu2.data(), 2);
+            const auto tc1 = std::chrono::steady_clock::now();
+
+            for (int i = 0; i < kWarmup; ++i) npu_exec.linear_q4k(x2.data(), c.view, y_npu2.data(), 2);
+            const auto tn0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) npu_exec.linear_q4k(x2.data(), c.view, y_npu2.data(), 2);
+            const auto tn1 = std::chrono::steady_clock::now();
+
+            const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count() / kIters;
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / kIters;
+            const double cos0 = cosine_bf16(y_cpu2.data(), y_npu2.data(), c.view.rows);
+            const double cos1 = cosine_bf16(
+                y_cpu2.data() + c.view.rows, y_npu2.data() + c.view.rows, c.view.rows);
+            std::cout << "  [NPU M=2 DECODE GEMV] " << c.name << " cos0=" << cos0 << " cos1=" << cos1
+                      << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+            if (cos0 < 0.999 || cos1 < 0.999) {
+                std::cerr << "FAIL: NPU M=2 DECODE GEMV cosine < 0.999 on " << c.name << "\n";
+                return false;
+            }
+        }
+
+        // Fused M=2 Decode MLP parity, determinism, and timing
+        std::vector<raon::bf16_t> x2(2 * mlp_gu.cols);
+        for (auto& v : x2) v = raon::f32_to_bf16_rne(dist(rng));
+        std::vector<raon::bf16_t> y_cpu2(2 * mlp_dn.rows);
+        std::vector<raon::bf16_t> y_npu2(2 * mlp_dn.rows);
+        for (int i = 0; i < kWarmup; ++i) cpu_exec.linear_q4k_decode_mlp_m2(x2.data(), mlp_gu, mlp_dn, y_cpu2.data());
+        for (int i = 0; i < kIters; ++i) cpu_exec.linear_q4k_decode_mlp_m2(x2.data(), mlp_gu, mlp_dn, y_cpu2.data());
+
+        for (int i = 0; i < kWarmup; ++i) npu_exec.linear_q4k_decode_mlp_m2(x2.data(), mlp_gu, mlp_dn, y_npu2.data());
+        const auto tn0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) npu_exec.linear_q4k_decode_mlp_m2(x2.data(), mlp_gu, mlp_dn, y_npu2.data());
+        const auto tn1 = std::chrono::steady_clock::now();
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / kIters;
+        const double cos0 = cosine_bf16(y_cpu2.data(), y_npu2.data(), mlp_dn.rows);
+        const double cos1 = cosine_bf16(
+            y_cpu2.data() + mlp_dn.rows, y_npu2.data() + mlp_dn.rows, mlp_dn.rows);
+        std::cout << "  [NPU M=2 FUSED DECODE MLP] layer0 (1536->6144->1536, 1 disp) cos0=" << cos0
+                  << " cos1=" << cos1 << " npu=" << npu_ms << " ms\n";
+        if (cos0 < 0.995 || cos1 < 0.995) {
+            std::cerr << "FAIL: NPU M=2 FUSED DECODE MLP cosine < 0.995\n";
+            return false;
+        }
+        std::vector<raon::bf16_t> x2_alt(2 * mlp_gu.cols);
+        for (auto& v : x2_alt) v = raon::f32_to_bf16_rne(dist(rng));
+        std::vector<raon::bf16_t> y2_alt(2 * mlp_dn.rows);
+        npu_exec.linear_q4k_decode_mlp_m2(x2_alt.data(), mlp_gu, mlp_dn, y2_alt.data());
+        std::vector<raon::bf16_t> y2_det(2 * mlp_dn.rows);
+        for (int it = 0; it < 20; ++it) {
+            const auto& xin = (it % 2 == 0) ? x2 : x2_alt;
+            const auto& yref = (it % 2 == 0) ? y_npu2 : y2_alt;
+            npu_exec.linear_q4k_decode_mlp_m2(xin.data(), mlp_gu, mlp_dn, y2_det.data());
+            if (std::memcmp(y2_det.data(), yref.data(), y2_det.size() * sizeof(raon::bf16_t)) != 0) {
+                std::cerr << "FAIL: NPU M=2 FUSED DECODE MLP alternating-input non-deterministic at iter=" << it << "\n";
+                return false;
+            }
+        }
+    }
+
     // Unified lm_head (Q8_NPU mode=2 or Q4_K mode=0)
     if (q4nx.has("lm_head.weight")) {
         const std::string lm_quant = q4nx.metadata("lm_head_quant", "q8_0");
@@ -408,6 +477,43 @@ bool run_decode_gemv_unit_tests(
                       << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
             if (cos < 0.999 || arg_cpu != arg_npu) {
                 std::cerr << "FAIL: Unified NPU lm_head parity/argmax mismatch\n";
+                return false;
+            }
+        }
+
+        if (!is_q8 && npu_exec.supports_m2_decode_gemv()) {
+            std::vector<raon::bf16_t> x2(2 * cols);
+            std::vector<raon::bf16_t> y_cpu2(2 * rows);
+            std::vector<raon::bf16_t> y_npu2(2 * rows);
+            for (int tok = 0; tok < 2; ++tok) {
+                double sq = 0.0;
+                std::vector<float> xf(cols);
+                for (size_t i = 0; i < cols; ++i) {
+                    xf[i] = dist(rng);
+                    sq += static_cast<double>(xf[i]) * xf[i];
+                }
+                const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / cols) + 1e-6f);
+                for (size_t i = 0; i < cols; ++i) {
+                    x2[tok * cols + i] = raon::f32_to_bf16_rne(xf[i] * inv_rms);
+                }
+            }
+            cpu_exec.linear_q4k(x2.data(), w_q4k, y_cpu2.data(), 2);
+            npu_exec.linear_q4k(x2.data(), w_q4k, y_npu2.data(), 2);
+            const auto tn0 = std::chrono::steady_clock::now();
+            npu_exec.linear_q4k(x2.data(), w_q4k, y_npu2.data(), 2);
+            const auto tn1 = std::chrono::steady_clock::now();
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+            const double cos0 = cosine_bf16(y_cpu2.data(), y_npu2.data(), rows);
+            const double cos1 = cosine_bf16(y_cpu2.data() + rows, y_npu2.data() + rows, rows);
+            const size_t ac0 = argmax_bf16(y_cpu2.data(), rows);
+            const size_t an0 = argmax_bf16(y_npu2.data(), rows);
+            const size_t ac1 = argmax_bf16(y_cpu2.data() + rows, rows);
+            const size_t an1 = argmax_bf16(y_npu2.data() + rows, rows);
+            std::cout << "  [NPU M=2 LM_HEAD (q4_k)] cos0=" << cos0 << " cos1=" << cos1
+                      << " arg0=" << an0 << "(" << ac0 << ") arg1=" << an1 << "(" << ac1 << ")"
+                      << " npu=" << npu_ms << " ms\n";
+            if (cos0 < 0.999 || cos1 < 0.999 || ac0 != an0 || ac1 != an1) {
+                std::cerr << "FAIL: NPU M=2 Q4_K lm_head parity/argmax mismatch\n";
                 return false;
             }
         }
@@ -824,7 +930,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench] [--test-long-ctx] [--test-prefix-cache]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--dump-mtp <bin_path>] [--bench] [--test-long-ctx] [--test-prefix-cache]\n";
         return 1;
     }
 
@@ -835,6 +941,7 @@ int main(int argc, char** argv) {
     std::string lm_head_xclbin_path;
     std::string decode_gemv_xclbin_path;
     std::string mla_prefill_xclbin_path;
+    std::string dump_mtp_path;
     bool run_bench = false;
     bool test_long_ctx = false;
     bool test_prefix_cache = false;
@@ -849,6 +956,8 @@ int main(int argc, char** argv) {
             decode_gemv_xclbin_path = argv[++i];
         } else if (arg == "--mla-prefill" && i + 1 < argc) {
             mla_prefill_xclbin_path = argv[++i];
+        } else if (arg == "--dump-mtp" && i + 1 < argc) {
+            dump_mtp_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
         } else if (arg == "--test-long-ctx") {
@@ -1188,6 +1297,146 @@ int main(int argc, char** argv) {
         return 6;
     }
 
+    // 3e. M7B/M7C MTP standalone test, greedy 64-token equivalence A/B, and speculative checkpoint/restore
+    if (model.has_mtp()) {
+        std::cout << "Running M7B/M7C MTP parity dump, 64-token A/B equivalence, and checkpoint/restore tests...\n";
+        model.clear_prefix_cache();
+        model.clear_context();
+        const raon::bf16_t* lg_mtp_pre = model.prefill(prompt_ids.data(), prompt_ids.size());
+        const int32_t t0_id = static_cast<int32_t>(argmax_bf16(lg_mtp_pre, V));
+        std::vector<raon::bf16_t> mtp_lg_bf16(V);
+        const int32_t mtp_draft0 = model.mtp_step_for_test(t0_id, model.last_hidden_normed(), mtp_lg_bf16.data());
+        for (size_t i = 0; i < V; ++i) {
+            if (!std::isfinite(raon::bf16_to_f32(mtp_lg_bf16[i]))) {
+                std::cerr << "FAIL: non-finite MTP logit at idx=" << i << "\n";
+                return 23;
+            }
+        }
+        std::cout << "  [M7B MTP single-step] input_tok=" << t0_id << " -> draft_top1=" << mtp_draft0 << "\n";
+        if (!dump_mtp_path.empty()) {
+            std::vector<float> mtp_lg_f32(V);
+            for (size_t i = 0; i < V; ++i) mtp_lg_f32[i] = raon::bf16_to_f32(mtp_lg_bf16[i]);
+            write_f32_bin(dump_mtp_path, mtp_lg_f32.data(), V);
+            std::cout << "  [M7B] dumped FP32 MTP logits to " << dump_mtp_path << "\n";
+        }
+
+        const size_t n_dec = 64;
+        auto run_greedy_64 = [&](bool enable_mtp, std::vector<int32_t>& out_ids,
+                                 std::vector<std::vector<raon::bf16_t>>* out_logits, double& out_ms,
+                                 raon::RaonModel::SpeculationStats& out_stats) {
+            out_ids.clear();
+            if (out_logits) out_logits->clear();
+            model.set_mtp_enabled(enable_mtp);
+            model.reset_speculation_stats();
+            model.clear_prefix_cache();
+            model.clear_context();
+            const raon::bf16_t* lg0 = model.prefill(prompt_ids.data(), prompt_ids.size());
+            int32_t tok = static_cast<int32_t>(argmax_bf16(lg0, V));
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t s = 0; s < n_dec; ++s) {
+                const raon::bf16_t* lg = model.forward(tok);
+                if (out_logits && s < 16) {
+                    out_logits->emplace_back(lg, lg + V);
+                }
+                tok = static_cast<int32_t>(argmax_bf16(lg, V));
+                out_ids.push_back(tok);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out_stats = model.speculation_stats();
+        };
+
+        std::vector<int32_t> ids_off, ids_on;
+        std::vector<std::vector<raon::bf16_t>> lg_off, lg_on;
+        double ms_off = 0.0, ms_on = 0.0;
+        raon::RaonModel::SpeculationStats st_off{}, st_on{};
+        run_greedy_64(false, ids_off, &lg_off, ms_off, st_off);
+        run_greedy_64(true, ids_on, &lg_on, ms_on, st_on);
+
+        size_t matched = 0;
+        int first_mismatch = -1;
+        for (size_t s = 0; s < n_dec; ++s) {
+            if (ids_off[s] == ids_on[s]) {
+                ++matched;
+            } else if (first_mismatch < 0) {
+                first_mismatch = static_cast<int>(s);
+            }
+        }
+        const double acc_rate = (st_on.cycles > 0) ? (100.0 * st_on.hits / static_cast<double>(st_on.cycles)) : 0.0;
+        const double tps_off = n_dec * 1000.0 / ms_off;
+        const double tps_on = n_dec * 1000.0 / ms_on;
+        std::cout << "  [M7C 64-tok A/B] MTP=OFF: " << ms_off << " ms (" << tps_off << " tok/s)"
+                  << " | MTP=ON: " << ms_on << " ms (" << tps_on << " tok/s, speedup="
+                  << (tps_on / tps_off) << "x)\n"
+                  << "  [M7C Stats] match=" << matched << "/" << n_dec
+                  << ", cycles=" << st_on.cycles << ", hits=" << st_on.hits
+                  << ", misses=" << st_on.misses << ", accept_rate=" << acc_rate << "%\n";
+        double min_prefix_cos = 1.0;
+        const size_t print_limit = static_cast<size_t>(first_mismatch >= 0 ? first_mismatch + 2 : 12);
+        for (size_t s = 0; s < std::min<size_t>(16, lg_off.size()); ++s) {
+            const double c = cosine_bf16(lg_off[s].data(), lg_on[s].data(), V);
+            if (first_mismatch < 0 || s <= static_cast<size_t>(first_mismatch)) {
+                min_prefix_cos = std::min(min_prefix_cos, c);
+            }
+            if (s <= print_limit) {
+                std::cout << "    step " << s << ": cos=" << c
+                          << " off=" << ids_off[s] << " on=" << ids_on[s]
+                          << " off_logit[off]=" << raon::bf16_to_f32(lg_off[s][ids_off[s]])
+                          << " off_logit[on]=" << raon::bf16_to_f32(lg_off[s][ids_on[s]])
+                          << " on_logit[off]=" << raon::bf16_to_f32(lg_on[s][ids_off[s]])
+                          << " on_logit[on]=" << raon::bf16_to_f32(lg_on[s][ids_on[s]]) << "\n";
+            }
+        }
+        if (first_mismatch >= 0) {
+            const size_t fm = static_cast<size_t>(first_mismatch);
+            const float tie_gap = std::fabs(
+                raon::bf16_to_f32(lg_off[fm][ids_off[fm]]) -
+                raon::bf16_to_f32(lg_off[fm][ids_on[fm]]));
+            if (min_prefix_cos < 0.995 || tie_gap > 0.5f) {
+                std::cerr << "FAIL: M7C greedy 64-tok numerical divergence at step=" << first_mismatch
+                          << " min_cos=" << min_prefix_cos << " tie_gap=" << tie_gap << "\n";
+                return 24;
+            }
+            std::cout << "  [M7C NOTE] Token tie-break flip at step=" << first_mismatch
+                      << " (tie_gap=" << tie_gap << ", min_cos_up_to_flip=" << min_prefix_cos
+                      << ", Q4K M=2 vs M=1 BF16 rounding)\n";
+        }
+
+        // Speculative checkpoint/restore exactness with trace == nullptr (spec_.valid == true at checkpoint)
+        model.set_mtp_enabled(true);
+        model.clear_prefix_cache();
+        model.clear_context();
+        const raon::bf16_t* p_lg = model.prefill(prompt_ids.data(), prompt_ids.size());
+        int32_t ck_tok0 = static_cast<int32_t>(argmax_bf16(p_lg, V));
+        const raon::bf16_t* ck_lg1 = model.forward(ck_tok0);
+        int32_t ck_tok1 = static_cast<int32_t>(argmax_bf16(ck_lg1, V));
+        model.checkpoint();
+
+        std::vector<std::vector<raon::bf16_t>> spec_ref_logits(4, std::vector<raon::bf16_t>(V));
+        {
+            int32_t tok = ck_tok1;
+            for (size_t k = 0; k < 4; ++k) {
+                const raon::bf16_t* lg = model.forward(tok);
+                std::memcpy(spec_ref_logits[k].data(), lg, V * sizeof(raon::bf16_t));
+                tok = static_cast<int32_t>(argmax_bf16(lg, V));
+            }
+        }
+        model.restore();
+        {
+            int32_t tok = ck_tok1;
+            for (size_t k = 0; k < 4; ++k) {
+                const raon::bf16_t* lg = model.forward(tok);
+                if (std::memcmp(spec_ref_logits[k].data(), lg, V * sizeof(raon::bf16_t)) != 0) {
+                    std::cerr << "FAIL: speculative checkpoint/restore logits mismatch at step=" << k << "\n";
+                    return 25;
+                }
+                tok = static_cast<int32_t>(argmax_bf16(lg, V));
+            }
+        }
+        std::cout << "[PASS] M7B/M7C MTP parity, 64-token equivalence (" << tps_on
+                  << " vs " << tps_off << " tok/s), and speculative checkpoint/restore passed\n";
+    }
+
     // 4. NPU >255 consecutive dispatches stability test (3 * 103 = 309 launches)
     if (npu_active && prompt_ids.size() >= 16) {
         const uint64_t stress_start_disp = model.linear_executor()->npu_dispatch_count();
@@ -1265,9 +1514,10 @@ int main(int argc, char** argv) {
             };
         }
 
-        // Profile M=1 decode over 32 tokens after L=512 context
+        // Profile decode over 32 tokens after L=512 context (MTP ON when loaded, else M=1)
         model.clear_context();
         model.clear_prefix_cache();
+        model.reset_speculation_stats();
         {
             std::vector<int32_t> ctx512(512);
             for (size_t i = 0; i < 512; ++i) ctx512[i] = prompt_ids[i % prompt_ids.size()];
@@ -1284,6 +1534,7 @@ int main(int argc, char** argv) {
         const double dec32_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         const double dec32_tps = 32.0 * 1000.0 / dec32_ms;
         const auto dps = model.profile_stats();
+        const auto dspec = model.speculation_stats();
         std::cout << "  [BENCH DECODE 32tok @ctx=512] " << dec32_ms << " ms (" << dec32_tps << " tok/s)"
                   << " | emb=" << dps.embed_ple_ms
                   << " mhc=" << dps.mhc_ms
@@ -1293,7 +1544,19 @@ int main(int argc, char** argv) {
                   << " mla_attn=" << dps.mla_attn_ms
                   << " mlp=" << dps.mlp_ms
                   << " ple=" << dps.ple_gate_ms
-                  << " lm=" << dps.lm_head_ms << "\n";
+                  << " lm=" << dps.lm_head_ms
+                  << " mtp=" << dps.mtp_ms;
+        if (npu_active) {
+            std::cout << " | npu(h2d=" << dps.npu.h2d_ms
+                      << " ert=" << dps.npu.ert_ms
+                      << " d2h=" << dps.npu.d2h_ms
+                      << " disps=" << dps.npu.npu_dispatches
+                      << " cpu_fb=" << dps.npu.cpu_fallback_q4k_calls << ")";
+        }
+        if (dspec.cycles > 0) {
+            std::cout << " | spec(cyc=" << dspec.cycles << " hit=" << dspec.hits << " miss=" << dspec.misses << ")";
+        }
+        std::cout << "\n";
         bench_json["decode_32_at_512"] = {
             {"ms", dec32_ms},
             {"tok_per_s", dec32_tps},
@@ -1306,6 +1569,15 @@ int main(int argc, char** argv) {
             {"mlp_ms", dps.mlp_ms},
             {"ple_gate_ms", dps.ple_gate_ms},
             {"lm_head_ms", dps.lm_head_ms},
+            {"mtp_ms", dps.mtp_ms},
+            {"npu_h2d_ms", dps.npu.h2d_ms},
+            {"npu_ert_ms", dps.npu.ert_ms},
+            {"npu_d2h_ms", dps.npu.d2h_ms},
+            {"npu_dispatches", dps.npu.npu_dispatches},
+            {"npu_cpu_fallback_calls", dps.npu.cpu_fallback_q4k_calls},
+            {"spec_cycles", dspec.cycles},
+            {"spec_hits", dspec.hits},
+            {"spec_misses", dspec.misses},
         };
         model.set_profiling(false);
     }

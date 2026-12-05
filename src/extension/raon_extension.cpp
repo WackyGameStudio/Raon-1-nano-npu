@@ -233,6 +233,7 @@ public:
                   << "(min_kv=" << model_.linear_executor()->mla_decode_min_kv() << ")"
                   << ", prefix_cache_mb=" << (model_.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
                   << ", prefix_stride=" << model_.prefix_cache_stride_tokens()
+                  << ", mtp=" << (model_.is_mtp_active() ? "on(k=1)" : (model_.has_mtp() ? "disabled" : "none"))
                   << std::endl;
     }
 

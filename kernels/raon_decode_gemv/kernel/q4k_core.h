@@ -220,7 +220,8 @@ void _Q4K_x_bf16(
         aie::accum<accfloat, PARALLEL_ROWS> temp_acc;
         temp_acc.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
 
-        AIE_LOOP_UNROLL_FULL
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(LOADS_PER_GROUP, LOADS_PER_GROUP)
         for (int l = 0; l < LOADS_PER_GROUP; l++) {
             aie::vector<uint4, NIBBLES_PER_LOAD> q_raw =
                 aie::load_v<NIBBLES_PER_LOAD>(it_quant);
@@ -305,6 +306,119 @@ void _Q4K_x_bf16(
         c_accum_b, acc_b.template to_vector<float>(), a_S);
     c_accum_m = bf16_limb::mac_f32_bf16_low(
         c_accum_m, acc_m.template to_vector<float>(), a_M);
+}
+
+void _Q4K_x_bf16_m2(
+    q4k_accum_t & c0_s,
+    q4k_accum_t & c0_m,
+    q4k_accum_t & c0_b,
+    q4k_accum_t & c1_s,
+    q4k_accum_t & c1_m,
+    q4k_accum_t & c1_b,
+    bf16 * x0,
+    bf16 * x1,
+    q4k_block_t* w_buffer,
+    bf16* b_col_reduce0,
+    bf16* b_col_reduce1
+) {
+    static constexpr int SUPER_BLOCK_SIZE  = 256;
+    static constexpr int GROUPS_PER_SB     = SUPER_BLOCK_SIZE / GGML_GROUP_SIZE;
+    static constexpr int NIBBLES_PER_LOAD  = 128;
+    static constexpr int COLS_PER_LOAD     = NIBBLES_PER_LOAD / PARALLEL_ROWS;
+    static constexpr int LOADS_PER_GROUP   = GGML_GROUP_SIZE / COLS_PER_LOAD;
+
+    uint4* it_quant = w_buffer->qs;
+    uint8* it_scale = w_buffer->scales;
+    uint8* it_min   = w_buffer->mins;
+
+    bf16* it_red0 = b_col_reduce0;
+    bf16* it_red1 = b_col_reduce1;
+    bf16* it_x0 = x0;
+    bf16* it_x1 = x1;
+
+    const aie::vector<uint8, NIBBLES_PER_LOAD> bias_bytes =
+        aie::broadcast<uint8, NIBBLES_PER_LOAD>(Q4_BIASED_EXP_BYTE);
+
+    aie::accum<accfloat, PARALLEL_ROWS> acc_s0, acc_m0, acc_b0;
+    aie::accum<accfloat, PARALLEL_ROWS> acc_s1, acc_m1, acc_b1;
+    acc_s0.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+    acc_m0.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+    acc_b0.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+    acc_s1.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+    acc_m1.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+    acc_b1.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE( GROUPS_PER_SB, GROUPS_PER_SB )
+    for (int g = 0; g < GROUPS_PER_SB; g++) {
+        aie::vector<bf16, GGML_GROUP_SIZE> b_col0 = aie::load_v<GGML_GROUP_SIZE>(it_x0);
+        aie::vector<bf16, GGML_GROUP_SIZE> b_col1 = aie::load_v<GGML_GROUP_SIZE>(it_x1);
+
+        aie::accum<accfloat, PARALLEL_ROWS> temp_acc0;
+        aie::accum<accfloat, PARALLEL_ROWS> temp_acc1;
+        temp_acc0.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+        temp_acc1.from_vector(aie::zeros<bf16, PARALLEL_ROWS>());
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(LOADS_PER_GROUP, LOADS_PER_GROUP)
+        for (int l = 0; l < LOADS_PER_GROUP; l++) {
+            aie::vector<uint4, NIBBLES_PER_LOAD> q_raw =
+                aie::load_v<NIBBLES_PER_LOAD>(it_quant);
+            it_quant += NIBBLES_PER_LOAD / 2;
+
+            aie::vector<bf16, NIBBLES_PER_LOAD> q_bf16 =
+                _q4_biased_bf16(q_raw, bias_bytes);
+
+            AIE_LOOP_UNROLL_FULL
+            for (int k = 0; k < COLS_PER_LOAD; k++) {
+                aie::vector<bf16, PARALLEL_ROWS> a_col =
+                    q_bf16.template extract<PARALLEL_ROWS>(k);
+                const int idx = l * COLS_PER_LOAD + k;
+                temp_acc0 = aie::mac(temp_acc0, a_col, b_col0.get(idx));
+                temp_acc1 = aie::mac(temp_acc1, a_col, b_col1.get(idx));
+            }
+        }
+
+        aie::accum<accfloat, PARALLEL_ROWS> s_acc;
+        s_acc.from_vector(aie::to_float(aie::load_v<PARALLEL_ROWS>(it_scale), 0));
+        aie::vector<bf16, PARALLEL_ROWS> a_scales = s_acc.template to_vector<bf16>();
+
+        acc_s0 = bf16_limb::mac_f32_bf16_safe(
+            acc_s0, temp_acc0.template to_vector<float>(), a_scales);
+        acc_s1 = bf16_limb::mac_f32_bf16_safe(
+            acc_s1, temp_acc1.template to_vector<float>(), a_scales);
+
+        acc_b0 = aie::mac(acc_b0, a_scales, *(it_red0 + 1));
+        acc_b0 = aie::mac(acc_b0, a_scales, *it_red0);
+        acc_b1 = aie::mac(acc_b1, a_scales, *(it_red1 + 1));
+        acc_b1 = aie::mac(acc_b1, a_scales, *it_red1);
+
+        aie::accum<accfloat, PARALLEL_ROWS> m_acc;
+        m_acc.from_vector(aie::to_float(aie::load_v<PARALLEL_ROWS>(it_min), 0));
+        aie::vector<bf16, PARALLEL_ROWS> a_mins = m_acc.template to_vector<bf16>();
+        acc_m0 = aie::mac(acc_m0, a_mins, *(it_red0 + 1));
+        acc_m0 = aie::mac(acc_m0, a_mins, *it_red0);
+        acc_m1 = aie::mac(acc_m1, a_mins, *(it_red1 + 1));
+        acc_m1 = aie::mac(acc_m1, a_mins, *it_red1);
+
+        it_red0  += REDUCE_LIMBS;
+        it_red1  += REDUCE_LIMBS;
+        it_x0    += GGML_GROUP_SIZE;
+        it_x1    += GGML_GROUP_SIZE;
+        it_scale += PARALLEL_ROWS;
+        it_min   += PARALLEL_ROWS;
+    }
+
+    aie::vector<bf16, PARALLEL_ROWS> a_S = aie::load_v<PARALLEL_ROWS>(w_buffer->S);
+    aie::vector<bf16, PARALLEL_ROWS> a_M = aie::load_v<PARALLEL_ROWS>(w_buffer->M);
+
+    c0_s = bf16_limb::mac_f32_bf16_safe(c0_s, acc_s0.template to_vector<float>(), a_S);
+    c0_b = bf16_limb::mac_f32_bf16_safe(c0_b, acc_b0.template to_vector<float>(), a_S);
+    c0_m = bf16_limb::mac_f32_bf16_low(c0_m, acc_m0.template to_vector<float>(), a_M);
+
+    c1_s = bf16_limb::mac_f32_bf16_safe(c1_s, acc_s1.template to_vector<float>(), a_S);
+    c1_b = bf16_limb::mac_f32_bf16_safe(c1_b, acc_b1.template to_vector<float>(), a_S);
+    c1_m = bf16_limb::mac_f32_bf16_low(c1_m, acc_m1.template to_vector<float>(), a_M);
 }
 
 /// @brief Zero the accumulator pair, once per output row block.

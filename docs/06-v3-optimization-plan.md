@@ -114,8 +114,8 @@
 | **M6A** | **`Q4_K lm_head` 활성화 & A/B 검증** | 디코드 트래픽 `37.6%` (`424 MB`) | 단문 **`41.58 tok/s` (`+17.8%`)**, 지속 **`24.13 tok/s` (`+33.8%`)**, `CLIcK-25` **`17/25`** (vs `Q8` `16/25`), 용량 **`-193 MB`** | **완료 / `GO`** (배포 권장) |
 | **M6B** | **지속 부하 원인 분해 & 임계값 재튜닝** | E-코어 `2.5K~4K` MLA + 호스트 샘플러 확인 | `Sampler(rln=-1)` 오버헤드 `0 ms` 확인, **`GameMode min_kv=2048`** 적용 (`+9.3~10.7%`) | **완료 / 적용** (`xrt_linear_executor.cpp`) |
 | **M6C** | **`<think>` 예산 강제 & 게임 NPC 프로파일** | `600~2,048+` 토큰 장문 추론 지연 | RPG NPC **`1.06~1.63 s`** (`34 tok/s`, `<tool_call>` 100%) + 초과 시 `think: false` 회수 | **완료 / 검증됨** |
-| **M7** | **`Raon1NanoMTP` ($k=1$) + $M=2$ GEMV + 섀도우 버퍼 (`forward` 투명 우회)** | $M=1$ 메모리 대역폭 천장 | Gate 1 채택률 **`75.16%`** (`tool_call` `96.8%`), `Q4_K` 결합 시 **`~46.7~50.9 tok/s`** 기대 | **Gate 1 통과 + Gate 2 우회 설계 확정 → 구현 착수** |
-| **M8** | **M7 이후 정밀 프로파일링 & 호스트/NPU 디스패치 튜닝** | $M=2$ 임계값 / H2D / ERT 버블 | M7 이후 추가 가속 여지 계측 및 최적화 | **M7 완료 후 착수** |
+| **M7** | **`Raon1NanoMTP` ($k=1$) + $M=2$ GEMV + 섀도우 버퍼 (`forward` 투명 우회)** | $M=1$ 메모리 대역폭 천장 | C++ `@512`: **`51.44 tok/s`** (`GameMode 44.80`), `CLIcK-25` **`17/25`** (`42.23 tok/s`), NPC **`0.93~0.96s`** (`<tool_call> 50.4 tok/s`) | **완료 / `GO`** |
+| **M8** | **M7 이후 정밀 프로파일링 & 호스트/NPU 디스패치 튜닝** | $M=2$ 임계값 / `mtp_ms` / H2D·D2H·CPU 핫스팟 | M7 프로파일 기반 추가 가속 검증 | **다음 단계 착수** |
 | **보류** | `aie2p-launchlib` / `RDA` 전체 NPU화 | 초장문 콜드 프리필 / 호스트 동기 왕복 | 초장문 +10~20% / NPU 100% | **보류** (`G=2` + Prefix Cache로 현 ROI 낮음) |
 
 ---
@@ -222,5 +222,39 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 
 ### 9.3 최종 판정: **M7 Gate 1 통과 (`GO`) → Gate 2 우회 방식으로 즉시 착수**
 * SFT/RL 차이에도 불구하고 실제 한국어 추론과 XML `<tool_call>` JSON에서 **Top-1 `75.16%` (도구 호출 본문 `96.77%`)**를 기록해 Gate 1 기준(`>= 60%`)을 여유 있게 통과했습니다.
-* 또한 FLM `automodel.cpp`의 확장 모델 루프(`forward(x_t)` 1토큰 호출)에 대해 `RaonModel::forward(x_t)` 내부에서 1-토큰 투명 투기적 디코딩(`MTP` + `M=2` 검증 + L2-hot Ping-Pong 섀도우 스왑)으로 **Gate 2(`flm.exe` 수정·업스트림 PR)를 완전히 우회**할 수 있음이 확인되었으므로, M6A+M6B+M6C를 로컬 체크포인트로 저장한 뒤 곧바로 M7 구현에 착수합니다.
+* **M7 Gate 1 (`GO` 완료) & Gate 2 우회 구현 완료:**
+  * [eval_mtp_acceptance.py](../scripts/eval_mtp_acceptance.py) (`CLIcK` + `M6C` RPG NPC `1,900` 토큰)에서 Overall Top-1 채택률 **`75.16%`** (`<tool_call>` 본문 `96.77%`)를 달성해 Gate 1을 통과했습니다.
+  * FLM `automodel.cpp` 수정 없이 `RaonModel::forward(x_t)` 내부 투명 1-토큰 투기 디코딩(Section 10)을 구현·검증 완료했습니다.
+
+---
+
+## 10. M7 실측 결과 (`M=2` IRON 커널 · `Raon1NanoMTP` · 투명 1-토큰 투기 디코딩)
+
+### 10.1 M7A — $M = 2$ 통합 AIE2p IRON 커널 + `model.q4nx` 변환
+* **커널 확장 ([decode_gemv_aie.py](../kernels/raon_decode_gemv/iron/decode_gemv_aie.py), [q4k_core.h](../kernels/raon_decode_gemv/kernel/q4k_core.h), [qmm.cc](../kernels/raon_decode_gemv/kernel/qmm.cc)):**
+  * 단일 `hw_context` 내 `mode 4` (`Q4_K` $M=2$ GEMV) 및 `mode 5` ($M=2$ Fused SwiGLU MLP) 추가, `noinline` 공유 헬퍼 및 파이프라인 루프로 16 KiB AIE2p 프로그램 메모리 제약 준수 (`core_0_2.elf .text = 15,600 B <= 16,384 B`, 타일 L1 `49.44 KiB / 64 KiB`).
+  * XDNA 2 실기 단위 검증: `lm_head_q4k` `M=2` **`3.557~3.568 ms`** (`1.016x` of `M=1`, `cos >= 0.999994`, 두 토큰 argmax 100% 일치), `Fused Decode MLP` `M=2` **`0.379~0.416 ms`** (`cos >= 0.999905`), `rda.qkvgf_a` `M=2` **`0.203~0.208 ms`**.
+* **변환기 ([convert_q4nx.py](../scripts/convert_q4nx.py)):** `--include-mtp`로 `model.layers.24.*` (`Raon1NanoMTP` `36.61 MB`)를 `model.q4nx`에 통합 패킹 (`3,215.26 MB` / `2.994 GiB`, `950` 텐서 — 기존 `v2.0.2 Q8_NPU` 대비 여전히 **`-156.71 MB`** 절감).
+
+### 10.2 M7B & M7C — C++ MTP 정합, 투명 1-토큰 룩어헤드 & 회귀 검증
+* **PyTorch BF16 vs C++ `Raon1NanoMTP` 정합:** `cos = 0.937823` (동일 프롬프트에서 Q4_K 타깃 모델 자체의 PyTorch BF16 대비 `cos = 0.929379`, Q8_NPU 타깃 `0.931594`를 상회) 및 **Top-3 드래프트 토큰 `[1826, 217211, 194357]` 100% 일치**.
+* **탐욕(Greedy) 64-토큰 A/B & 상태 불변식 (`tests/test_raon_core.cpp`):**
+  * `step 0..10` 전 스텝 `cos = 0.999812 ~ 0.999982`, `step 10`에서의 단일 차이는 동일 로짓 값(`tie_gap = 0 ~ 0.25`)의 1-ULP BF16 반올림 타이브레이크 확인.
+  * `spec_.valid == true` 상태에서의 `checkpoint()/restore()` 4스텝 비트 일치(bit-exact), Prefix Tree Cache 6턴 멀티엔티티·LRU 테스트(`cos = 1.0` / `0.99965`), `v2.0.2 Q8_NPU` 회귀 테스트(`cos = 0.9991`) 모두 `exit 0` 통과.
+* **C++ `raon_core_test.exe --bench` (`@ctx=512`, 32토큰):**
+  * **`Default Mode`:** **`51.44 tok/s`** (`622.13 ms`, `spec: cyc=17, hit=15, miss=1`, `mtp=88.12 ms`, `lm=58.95 ms`, `mlp=161.43 ms`, `rda_proj=109.00 ms`, `mla_attn=55.77 ms`, `cpu_fb=457`).
+  * **`GameMode` (`RAON_GAME_MODE=1`):** **`44.80 tok/s`** (`714.24 ms`, `spec: cyc=17, hit=15, miss=1`, `mtp=94.60 ms`, `mla_attn=95.30 ms`, `disps=1492`, `cpu_fb=0`).
+
+### 10.3 라이브 `flm.exe serve` A/B · `CLIcK-25` · `M6C NPC` 실측 비교
+
+| 평가 항목 | `MTP=OFF` (`Q4_K`) | `MTP=ON` (`RAON_MTP=1`) | 향상 / 비고 |
+|---|---:|---:|---|
+| **`Default` 단문 (`57 tok`) / 256토큰 한국어 (`think=false`)** | `39.56` / `38.53 tok/s` | **`42.26` / `41.48 tok/s`** | `gen_256` `+7.7%` |
+| **`Default` 장문 (`2,973 tok`) / `<tool_call>`** | `34.87` / `35.17 tok/s` | **`37.04` / `49.31 tok/s`** | `<tool_call>` **`+40.2%`** (`0.629 s`) |
+| **`Default` `CLIcK-25` (`seed=42`, `max_tok=2048`)** | `17/25` (`24.13 tok/s`, M6A) | **`17/25 (68.00%)`, `42.23 tok/s`** | **정확도 손실 0 / 실전 지속 속도 `+75.0%`** (vs `v2.0.2 Q8` `2.34x`) |
+| **`GameMode` 256토큰 / 장문 (`2,973 tok`) / `<tool_call>`** | `34.94` / `26.98` / `30.85 tok/s` | **`37.94` / `31.56` / `41.76 tok/s`** | 장문 **`+17.0%`**, `<tool_call>` **`+35.4%`** |
+| **`GameMode` NPC (`budget_128 / 256 / 512 / 2048` 평균 지연)** | `1.63 / 1.14 / 1.16 / 1.06 s` (M6C) | **`1.27 / 0.94 / 0.93 / 0.96 s`** | **전 구간 `1초` 이내 응답**, `<tool_call> 50.1~50.4 tok/s`, `bf=0/20` |
+
+> **M8 개선 타깃 도출:** M7 1사이클(`MTP` + `step_2_tokens`)이 `Default` 기준 `~36.7 ms`(`M=1` `25.4 ms` 대비 `1.44x`)를 소모하고 있으며, 프로파일상 ① `Default` `cpu_fb=457` (`M=2` 소형 선형층 `<3 MB` 임계값 재검토), ② `mtp_predict_next_token` CPU 오버헤드(`259,840` 스칼라 argmax, `run_mla_attn_step_for_layer` 힙 할당, `decode_bo_x` 풀버퍼 싱크), ③ `GameMode` `@ctx=512` CPU `mla_attn=95.30 ms`가 핵심 최적화 대상입니다.
+
 
