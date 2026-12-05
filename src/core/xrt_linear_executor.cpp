@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -194,6 +195,12 @@ struct XrtNpuLinearExecutor::Impl {
     size_t npu_min_tokens = 16;
     bool enabled = false;
     std::atomic<uint64_t> dispatch_count{0};
+    std::atomic<uint64_t> cpu_fallback_calls{0};
+    uint64_t timed_npu_calls = 0;
+    uint64_t timed_dispatches = 0;
+    double h2d_ms = 0.0;
+    double ert_ms = 0.0;
+    double d2h_ms = 0.0;
 
     std::mutex mutex;
     std::unique_ptr<xrt::device> device;
@@ -329,12 +336,35 @@ uint64_t XrtNpuLinearExecutor::npu_dispatch_count() const noexcept {
     return impl_->dispatch_count.load(std::memory_order_relaxed);
 }
 
+NpuTimingStats XrtNpuLinearExecutor::npu_timing_stats() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    NpuTimingStats stats;
+    stats.npu_q4k_calls = impl_->timed_npu_calls;
+    stats.npu_dispatches = impl_->timed_dispatches;
+    stats.cpu_fallback_q4k_calls = impl_->cpu_fallback_calls.load(std::memory_order_relaxed);
+    stats.h2d_ms = impl_->h2d_ms;
+    stats.ert_ms = impl_->ert_ms;
+    stats.d2h_ms = impl_->d2h_ms;
+    return stats;
+}
+
+void XrtNpuLinearExecutor::reset_npu_timing() noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->cpu_fallback_calls.store(0, std::memory_order_relaxed);
+    impl_->timed_npu_calls = 0;
+    impl_->timed_dispatches = 0;
+    impl_->h2d_ms = 0.0;
+    impl_->ert_ms = 0.0;
+    impl_->d2h_ms = 0.0;
+}
+
 void XrtNpuLinearExecutor::linear_q4k(
     const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) {
     if (m_tokens == 0) return;
 
     if (!impl_->enabled || m_tokens < impl_->npu_min_tokens ||
         (w.cols % kDesiredK) != 0 || w.cols > kMaxDin) {
+        impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
         impl_->cpu_fallback.linear_q4k(x, w, y, m_tokens);
         return;
     }
@@ -342,9 +372,13 @@ void XrtNpuLinearExecutor::linear_q4k(
     std::lock_guard<std::mutex> lock(impl_->mutex);
     Impl::PreparedWeight* pw = impl_->prepare_locked(w);
     if (!pw) {
+        impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
         impl_->cpu_fallback.linear_q4k(x, w, y, m_tokens);
         return;
     }
+
+    using clock = std::chrono::steady_clock;
+    impl_->timed_npu_calls += 1;
 
     const size_t din = pw->din;
     const size_t dout_valid = pw->dout_valid;
@@ -353,6 +387,7 @@ void XrtNpuLinearExecutor::linear_q4k(
     const auto* bo_y = reinterpret_cast<const bf16_t*>(impl_->shared_bo_y.data());
 
     for (size_t off = 0; off < m_tokens; off += kChunkM) {
+        const auto t0 = clock::now();
         const size_t chunk = std::min<size_t>(kChunkM, m_tokens - off);
         const size_t copy_elems = chunk * din;
         std::memcpy(bo_x, x + off * din, copy_elems * sizeof(bf16_t));
@@ -361,11 +396,22 @@ void XrtNpuLinearExecutor::linear_q4k(
         }
 
         // Sync active prefix (page-aligned size up to full active X slice)
-        impl_->shared_bo_x.sync_to_device();
+        const size_t x_sync_bytes = std::min<size_t>(
+            impl_->shared_bo_x.bo().size(),
+            round_up(kChunkM * din * sizeof(bf16_t), 4096));
+        impl_->shared_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+        const auto t1 = clock::now();
+
         pw->run.start();
         flm::npu::wait_for_completion(pw->run, "raon_dequant_mm_512");
         impl_->dispatch_count.fetch_add(1, std::memory_order_relaxed);
-        impl_->shared_bo_y.sync_from_device();
+        impl_->timed_dispatches += 1;
+        const auto t2 = clock::now();
+
+        const size_t y_sync_bytes = std::min<size_t>(
+            impl_->shared_bo_y.bo().size(),
+            round_up(chunk * dout_pad * sizeof(bf16_t), 4096));
+        impl_->shared_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
 
         if (dout_valid == dout_pad) {
             std::memcpy(y + off * dout_valid, bo_y, chunk * dout_valid * sizeof(bf16_t));
@@ -377,6 +423,10 @@ void XrtNpuLinearExecutor::linear_q4k(
                     dout_valid * sizeof(bf16_t));
             }
         }
+        const auto t3 = clock::now();
+        impl_->h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        impl_->ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        impl_->d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 }
 

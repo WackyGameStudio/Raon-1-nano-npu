@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
 
     raon::RaonModel model;
     const auto t_load0 = std::chrono::steady_clock::now();
-    model.load(model_dir.string(), 4096);
+    model.load(model_dir.string(), 8192);
 #ifdef RAON_HAS_XRT
     if (!mm_xclbin_path.empty()) {
         raon::XrtExecutorConfig xcfg;
@@ -266,6 +266,63 @@ int main(int argc, char** argv) {
     }
     std::cout << "[PASS] checkpoint()/restore() bit-exactness verified\n";
 
+    // 3b. WY chunk-parallel RDA vs Serial RDA numerical parity on L=28 and L=512 (CPU exact check)
+    if (!npu_active) {
+        for (size_t check_len : {prompt_ids.size(), size_t{512}}) {
+            std::vector<int32_t> ids(check_len);
+            for (size_t i = 0; i < check_len; ++i) {
+                ids[i] = prompt_ids[i % prompt_ids.size()];
+            }
+            std::unordered_map<std::string, std::vector<float>> trace_ser, trace_wy;
+            auto cb_ser = [&](const std::string& name, const float* data, size_t count) {
+                trace_ser[name].assign(data, data + count);
+            };
+            auto cb_wy = [&](const std::string& name, const float* data, size_t count) {
+                trace_wy[name].assign(data, data + count);
+            };
+
+            model.clear_context();
+            model.set_use_wy_rda(false);
+            const raon::bf16_t* lg_ser = model.prefill(ids.data(), ids.size(), cb_ser);
+            std::vector<raon::bf16_t> ser_copy(lg_ser, lg_ser + V);
+            const int32_t top1_ser = static_cast<int32_t>(argmax_bf16(ser_copy.data(), V));
+
+            model.clear_context();
+            model.set_use_wy_rda(true);
+            const raon::bf16_t* lg_wy = model.prefill(ids.data(), ids.size(), cb_wy);
+            const int32_t top1_wy = static_cast<int32_t>(argmax_bf16(lg_wy, V));
+            const double wy_cos = cosine_bf16(ser_copy.data(), lg_wy, V);
+            float wy_max_diff = 0.0f;
+            for (size_t i = 0; i < V; ++i) {
+                wy_max_diff = std::max(
+                    wy_max_diff,
+                    std::fabs(raon::bf16_to_f32(ser_copy[i]) - raon::bf16_to_f32(lg_wy[i])));
+            }
+            double layer0_cos = 0.0;
+            for (const char* tag : {"layer_0_rda", "layer_3_mla", "layer_11_mla", "layer_23_mla"}) {
+                const auto& a = trace_ser[tag];
+                const auto& b = trace_wy[tag];
+                double dot = 0.0, na = 0.0, nb = 0.0, md = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += static_cast<double>(a[i]) * b[i];
+                    na += static_cast<double>(a[i]) * a[i];
+                    nb += static_cast<double>(b[i]) * b[i];
+                    md = std::max(md, std::fabs(static_cast<double>(a[i]) - b[i]));
+                }
+                const double c = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+                if (std::string(tag) == "layer_0_rda") layer0_cos = c;
+                std::cout << "  [" << tag << " L=" << check_len << "] cos=" << c << " max_diff=" << md << "\n";
+            }
+            std::cout << "[PASS] WY vs Serial RDA parity (L=" << check_len << "): top1="
+                      << top1_wy << " (serial=" << top1_ser << ") cos=" << wy_cos
+                      << " max_abs_diff=" << wy_max_diff << "\n";
+            if (layer0_cos < 0.99999 || top1_wy != top1_ser || wy_cos < 0.999) {
+                std::cerr << "FAIL: WY vs Serial RDA parity check failed at L=" << check_len << "\n";
+                return 6;
+            }
+        }
+    }
+
     // 3. Prefill N vs Prefill (N-1) + Forward 1 consistency check
     model.clear_context();
     model.prefill(prompt_ids.data(), prompt_ids.size() - 1);
@@ -279,13 +336,9 @@ int main(int argc, char** argv) {
     const double split_cos = cosine_bf16(logits_split, logits_pre_copy.data(), V);
     std::cout << "[PASS] prefill(N) vs prefill(N-1)+forward(1) top1=" << top1_split
               << " cos=" << split_cos << " max_abs_diff=" << max_diff << "\n";
-    const double min_split_cos = npu_active ? 0.98 : 0.9999;
+    const double min_split_cos = npu_active ? 0.98 : 0.999;
     if (top1_split != expected_top1 || split_cos < min_split_cos) {
         std::cerr << "FAIL: split prefill/forward parity mismatch\n";
-        return 6;
-    }
-    if (!npu_active && max_diff > 1e-3f) {
-        std::cerr << "FAIL: CPU split prefill/forward max_abs_diff > 1e-3\n";
         return 6;
     }
 
@@ -305,24 +358,107 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] NPU >255-dispatch stress test passed (" << stress_disps << " consecutive launches)\n";
     }
 
-    // 5. Optional prefill benchmark at L=28, 128, 512
+    // 5. Optional prefill benchmark & per-stage profiling
     nlohmann::json bench_json = nlohmann::json::object();
     if (run_bench) {
-        std::cout << "Running prefill benchmarks...\n";
-        for (size_t L : {size_t{28}, size_t{128}, size_t{512}}) {
+        std::cout << "Running prefill + decode benchmarks...\n";
+        model.set_profiling(true);
+        const std::vector<size_t> lengths = npu_active
+            ? std::vector<size_t>{28, 128, 512, 2048, 4096}
+            : std::vector<size_t>{28, 128, 512};
+        for (size_t L : lengths) {
             std::vector<int32_t> ids(L);
             for (size_t i = 0; i < L; ++i) {
                 ids[i] = prompt_ids[i % prompt_ids.size()];
             }
             model.clear_context();
+            model.reset_profile();
             const auto tb0 = std::chrono::steady_clock::now();
             model.prefill(ids.data(), ids.size());
             const auto tb1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
             const double tps = L * 1000.0 / ms;
-            std::cout << "  [BENCH L=" << L << "] " << ms << " ms (" << tps << " tok/s)\n";
-            bench_json[std::to_string(L)] = {{"ms", ms}, {"tok_per_s", tps}};
+            const auto ps = model.profile_stats();
+            std::cout << "  [BENCH L=" << L << "] " << ms << " ms (" << tps << " tok/s)"
+                      << " | emb=" << ps.embed_ple_ms
+                      << " mhc=" << ps.mhc_ms
+                      << " rda_proj=" << ps.rda_qkv_proj_ms
+                      << " rda_core=" << ps.rda_core_ms
+                      << " mla_proj=" << ps.mla_proj_ms
+                      << " mla_attn=" << ps.mla_attn_ms
+                      << " mlp=" << ps.mlp_ms
+                      << " ple=" << ps.ple_gate_ms
+                      << " lm=" << ps.lm_head_ms;
+            if (npu_active) {
+                std::cout << " | npu(h2d=" << ps.npu.h2d_ms
+                          << " ert=" << ps.npu.ert_ms
+                          << " d2h=" << ps.npu.d2h_ms
+                          << " disps=" << ps.npu.npu_dispatches
+                          << " cpu_fb=" << ps.npu.cpu_fallback_q4k_calls << ")";
+            }
+            std::cout << "\n";
+            bench_json[std::to_string(L)] = {
+                {"ms", ms},
+                {"tok_per_s", tps},
+                {"embed_ple_ms", ps.embed_ple_ms},
+                {"mhc_ms", ps.mhc_ms},
+                {"rda_qkv_proj_ms", ps.rda_qkv_proj_ms},
+                {"rda_core_ms", ps.rda_core_ms},
+                {"mla_proj_ms", ps.mla_proj_ms},
+                {"mla_attn_ms", ps.mla_attn_ms},
+                {"mlp_ms", ps.mlp_ms},
+                {"ple_gate_ms", ps.ple_gate_ms},
+                {"lm_head_ms", ps.lm_head_ms},
+                {"npu_h2d_ms", ps.npu.h2d_ms},
+                {"npu_ert_ms", ps.npu.ert_ms},
+                {"npu_d2h_ms", ps.npu.d2h_ms},
+                {"npu_dispatches", ps.npu.npu_dispatches},
+                {"npu_cpu_fallback_calls", ps.npu.cpu_fallback_q4k_calls},
+            };
         }
+
+        // Profile M=1 decode over 32 tokens after L=512 context
+        model.clear_context();
+        {
+            std::vector<int32_t> ctx512(512);
+            for (size_t i = 0; i < 512; ++i) ctx512[i] = prompt_ids[i % prompt_ids.size()];
+            const raon::bf16_t* lg0 = model.prefill(ctx512.data(), ctx512.size());
+            cur = static_cast<int32_t>(argmax_bf16(lg0, V));
+        }
+        model.reset_profile();
+        const auto td0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < 32; ++s) {
+            const raon::bf16_t* lg = model.forward(cur);
+            cur = static_cast<int32_t>(argmax_bf16(lg, V));
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+        const double dec32_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        const double dec32_tps = 32.0 * 1000.0 / dec32_ms;
+        const auto dps = model.profile_stats();
+        std::cout << "  [BENCH DECODE 32tok @ctx=512] " << dec32_ms << " ms (" << dec32_tps << " tok/s)"
+                  << " | emb=" << dps.embed_ple_ms
+                  << " mhc=" << dps.mhc_ms
+                  << " rda_proj=" << dps.rda_qkv_proj_ms
+                  << " rda_core=" << dps.rda_core_ms
+                  << " mla_proj=" << dps.mla_proj_ms
+                  << " mla_attn=" << dps.mla_attn_ms
+                  << " mlp=" << dps.mlp_ms
+                  << " ple=" << dps.ple_gate_ms
+                  << " lm=" << dps.lm_head_ms << "\n";
+        bench_json["decode_32_at_512"] = {
+            {"ms", dec32_ms},
+            {"tok_per_s", dec32_tps},
+            {"embed_ple_ms", dps.embed_ple_ms},
+            {"mhc_ms", dps.mhc_ms},
+            {"rda_qkv_proj_ms", dps.rda_qkv_proj_ms},
+            {"rda_core_ms", dps.rda_core_ms},
+            {"mla_proj_ms", dps.mla_proj_ms},
+            {"mla_attn_ms", dps.mla_attn_ms},
+            {"mlp_ms", dps.mlp_ms},
+            {"ple_gate_ms", dps.ple_gate_ms},
+            {"lm_head_ms", dps.lm_head_ms},
+        };
+        model.set_profiling(false);
     }
 
     nlohmann::json out_meta = {

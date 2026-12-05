@@ -4,8 +4,19 @@
 #include "thread_pool.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace raon {
+
+/// Cumulative H2D / NPU ERT / D2H timing breakdown reported by hardware executors.
+struct NpuTimingStats {
+    uint64_t npu_q4k_calls = 0;
+    uint64_t npu_dispatches = 0;
+    uint64_t cpu_fallback_q4k_calls = 0;
+    double h2d_ms = 0.0;
+    double ert_ms = 0.0;
+    double d2h_ms = 0.0;
+};
 
 /// Runtime-neutral linear algebra interface.
 /// Phase 2A implements CpuAvx512LinearExecutor; Phase 2B swaps large projections
@@ -22,6 +33,12 @@ public:
 
     /// Total number of NPU kernel dispatches executed so far.
     virtual uint64_t npu_dispatch_count() const noexcept { return 0; }
+
+    /// Cumulative NPU linear offload & PCIe/H2D/D2H timing stats.
+    virtual NpuTimingStats npu_timing_stats() const noexcept { return {}; }
+
+    /// Reset cumulative NPU timing counters (does not reset total dispatch count).
+    virtual void reset_npu_timing() noexcept {}
 
     /// y[M, N] = x[M, K] @ W[N, K]^T, rounded to BF16.
     virtual void linear_q4k(

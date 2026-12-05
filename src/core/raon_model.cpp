@@ -3,10 +3,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <immintrin.h>
 #include <stdexcept>
 
 namespace raon {
@@ -57,6 +59,43 @@ void decode_q8_row_to_bf16(const Q8RowMajorView& tbl, int32_t row_idx, bf16_t* o
             og[i] = f32_to_bf16_rne(static_cast<float>(qg[i]) * sg);
         }
     }
+}
+
+inline __m512 load_bf16_16_as_f32_v(const bf16_t* p) noexcept {
+    const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m512i v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
+    return _mm512_castsi512_ps(v32);
+}
+
+inline __m512 load_i8_16_as_f32_v(const int8_t* p) noexcept {
+    const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v8));
+}
+
+inline __m256i pack_f32_16_to_bf16_rne_v(__m512 v) noexcept {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i rounded = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    return _mm512_cvtepi32_epi16(_mm512_srli_epi32(rounded, 16));
+}
+
+inline __m512 round_f32_16_bf16_v(__m512 v) noexcept {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i rounded = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    const __m512i masked = _mm512_and_si512(rounded, _mm512_set1_epi32(static_cast<int>(0xFFFF0000u)));
+    return _mm512_castsi512_ps(masked);
+}
+
+inline float hsum_f32_v(__m512 v) noexcept {
+    const __m256 lo = _mm512_castps512_ps256(v);
+    const __m256 hi = _mm512_extractf32x8_ps(v, 1);
+    const __m256 s256 = _mm256_add_ps(lo, hi);
+    const __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(s256), _mm256_extractf128_ps(s256, 1));
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    const __m128 sums2 = _mm_add_ss(sums, _mm_movehl_ps(sums, sums));
+    return _mm_cvtss_f32(sums2);
 }
 
 }  // namespace
@@ -217,10 +256,30 @@ void RaonModel::load(const std::string& model_dir, uint32_t max_context_length) 
     mlp_gate_up_buf_.resize(2 * cfg_.intermediate_size);
     mlp_act_buf_.resize(cfg_.intermediate_size);
     mhc_phi_buf_.resize(17);
+    mhc_flat_buf_.resize(S * H);
+    ple_mean_buf_.resize(H);
+    ple_gated_buf_.resize(cfg_.per_layer_embedding_dim);
+    ple_delta_raw_buf_.resize(H);
+    ple_delta_bf16_buf_.resize(H);
 
     clear_context();
     loaded_ = true;
     prepare_weights_for_executor();
+}
+
+void RaonModel::reset_profile() noexcept {
+    profile_ = RaonProfileStats{};
+    if (linear_) {
+        linear_->reset_npu_timing();
+    }
+}
+
+RaonModel::RaonProfileStats RaonModel::profile_stats() const noexcept {
+    RaonProfileStats out = profile_;
+    if (linear_) {
+        out.npu = linear_->npu_timing_stats();
+    }
+    return out;
 }
 
 void RaonModel::set_linear_executor(std::unique_ptr<ILinearExecutor> executor) {
@@ -303,38 +362,31 @@ int32_t RaonModel::restore() {
     return current_ctx_len_;
 }
 
-void RaonModel::run_mhc_route(
-    const bf16_t* stream_bf16,
-    const MhcWeights& w,
+namespace {
+
+void mhc_solve_token_params(
+    const float* phi_scaled,
+    float alpha_pre,
+    float alpha_post,
+    const float* b_pre,
+    const float* b_post,
+    float alpha_z,
+    const float* b_z,
+    float eta,
+    float mhc_post_factor,
     float* h_pre_out,
     float* h_post_out,
-    float* h_res_out) {
-    const size_t n = cfg_.raon_mhc_streams;  // 4
-    const size_t flat_dim = n * cfg_.hidden_size;  // 6144
-    std::vector<float> flat_f32(flat_dim);
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < flat_dim; ++i) {
-        const float v = bf16_to_f32(stream_bf16[i]);
-        flat_f32[i] = v;
-        sum_sq += static_cast<double>(v) * static_cast<double>(v);
-    }
-    const float inv = 1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(flat_dim)) + cfg_.raon_mhc_selector_eps);
-
-    linear_->linear_q8_rowmajor_f32(flat_f32.data(), w.phi, mhc_phi_buf_.data(), 1);
-    for (size_t i = 0; i < 17; ++i) {
-        mhc_phi_buf_[i] *= inv;
-    }
-
+    float* h_res_out) noexcept {
     for (size_t i = 0; i < 4; ++i) {
-        h_pre_out[i] = sigmoid_f32(w.alpha_pre * mhc_phi_buf_[i] + w.b_pre[i]);
-        h_post_out[i] = cfg_.raon_mhc_post_factor * sigmoid_f32(w.alpha_post * mhc_phi_buf_[4 + i] + w.b_post[i]);
+        h_pre_out[i] = sigmoid_f32(alpha_pre * phi_scaled[i] + b_pre[i]);
+        h_post_out[i] = mhc_post_factor * sigmoid_f32(alpha_post * phi_scaled[4 + i] + b_post[i]);
     }
 
     float Z[3][3];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             const int idx = r * 3 + c;
-            Z[r][c] = w.alpha_z * mhc_phi_buf_[8 + idx] + w.b_z[idx];
+            Z[r][c] = alpha_z * phi_scaled[8 + idx] + b_z[idx];
         }
     }
 
@@ -364,7 +416,7 @@ void RaonModel::run_mhc_route(
         }
     }
 
-    const float gamma = sigmoid_f32(w.eta);
+    const float gamma = sigmoid_f32(eta);
     const float inv_one_plus_rho = 1.0f / (1.0f + rho);
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
@@ -375,36 +427,64 @@ void RaonModel::run_mhc_route(
     }
 }
 
-void RaonModel::run_mhc_aggregate(
+void mhc_aggregate_token(
     const bf16_t* stream_bf16,
+    size_t H,
     const float* h_pre,
-    bf16_t* branch_in) {
-    const size_t H = cfg_.hidden_size;
+    bf16_t* branch_in) noexcept {
     const bf16_t* s0 = stream_bf16;
     const bf16_t* s1 = stream_bf16 + H;
     const bf16_t* s2 = stream_bf16 + 2 * H;
     const bf16_t* s3 = stream_bf16 + 3 * H;
-    const float w0 = h_pre[0], w1 = h_pre[1], w2 = h_pre[2], w3 = h_pre[3];
-    for (size_t d = 0; d < H; ++d) {
-        const float sum = w0 * bf16_to_f32(s0[d]) + w1 * bf16_to_f32(s1[d]) +
-                          w2 * bf16_to_f32(s2[d]) + w3 * bf16_to_f32(s3[d]);
+    const __m512 w0 = _mm512_set1_ps(h_pre[0]);
+    const __m512 w1 = _mm512_set1_ps(h_pre[1]);
+    const __m512 w2 = _mm512_set1_ps(h_pre[2]);
+    const __m512 w3 = _mm512_set1_ps(h_pre[3]);
+    size_t d = 0;
+    for (; d + 16 <= H; d += 16) {
+        __m512 sum = _mm512_mul_ps(w0, load_bf16_16_as_f32_v(s0 + d));
+        sum = _mm512_fmadd_ps(w1, load_bf16_16_as_f32_v(s1 + d), sum);
+        sum = _mm512_fmadd_ps(w2, load_bf16_16_as_f32_v(s2 + d), sum);
+        sum = _mm512_fmadd_ps(w3, load_bf16_16_as_f32_v(s3 + d), sum);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(branch_in + d), pack_f32_16_to_bf16_rne_v(sum));
+    }
+    for (; d < H; ++d) {
+        const float sum = h_pre[0] * bf16_to_f32(s0[d]) + h_pre[1] * bf16_to_f32(s1[d]) +
+                          h_pre[2] * bf16_to_f32(s2[d]) + h_pre[3] * bf16_to_f32(s3[d]);
         branch_in[d] = f32_to_bf16_rne(sum);
     }
 }
 
-void RaonModel::run_mhc_mix(
+void mhc_mix_token(
     const bf16_t* stream_bf16,
+    size_t H,
     const bf16_t* branch_out,
     const float* h_post,
     const float* h_res,
-    bf16_t* stream_out) {
-    const size_t H = cfg_.hidden_size;
+    bf16_t* stream_out) noexcept {
     const bf16_t* s0 = stream_bf16;
     const bf16_t* s1 = stream_bf16 + H;
     const bf16_t* s2 = stream_bf16 + 2 * H;
     const bf16_t* s3 = stream_bf16 + 3 * H;
 
-    for (size_t d = 0; d < H; ++d) {
+    size_t d = 0;
+    for (; d + 16 <= H; d += 16) {
+        const __m512 v0 = load_bf16_16_as_f32_v(s0 + d);
+        const __m512 v1 = load_bf16_16_as_f32_v(s1 + d);
+        const __m512 v2 = load_bf16_16_as_f32_v(s2 + d);
+        const __m512 v3 = load_bf16_16_as_f32_v(s3 + d);
+        const __m512 bo = load_bf16_16_as_f32_v(branch_out + d);
+        for (size_t i = 0; i < 4; ++i) {
+            const float* hr = h_res + i * 4;
+            __m512 acc = _mm512_mul_ps(_mm512_set1_ps(h_post[i]), bo);
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(hr[0]), v0, acc);
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(hr[1]), v1, acc);
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(hr[2]), v2, acc);
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(hr[3]), v3, acc);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(stream_out + i * H + d), pack_f32_16_to_bf16_rne_v(acc));
+        }
+    }
+    for (; d < H; ++d) {
         const float v0 = bf16_to_f32(s0[d]);
         const float v1 = bf16_to_f32(s1[d]);
         const float v2 = bf16_to_f32(s2[d]);
@@ -416,6 +496,143 @@ void RaonModel::run_mhc_mix(
             stream_out[i * H + d] = f32_to_bf16_rne(mixed + h_post[i] * bo);
         }
     }
+}
+
+}  // namespace
+
+void RaonModel::run_mhc_route(
+    const bf16_t* stream_bf16,
+    const MhcWeights& w,
+    float* h_pre_out,
+    float* h_post_out,
+    float* h_res_out) {
+    const size_t flat_dim = cfg_.raon_mhc_streams * cfg_.hidden_size;  // 6144
+    float* flat_f32 = mhc_flat_buf_.data();
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < flat_dim; ++i) {
+        const float v = bf16_to_f32(stream_bf16[i]);
+        flat_f32[i] = v;
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(flat_dim)) + cfg_.raon_mhc_selector_eps);
+
+    linear_->linear_q8_rowmajor_f32(flat_f32, w.phi, mhc_phi_buf_.data(), 1);
+    for (size_t i = 0; i < 17; ++i) {
+        mhc_phi_buf_[i] *= inv;
+    }
+    mhc_solve_token_params(
+        mhc_phi_buf_.data(), w.alpha_pre, w.alpha_post, w.b_pre, w.b_post,
+        w.alpha_z, w.b_z, w.eta, cfg_.raon_mhc_post_factor, h_pre_out, h_post_out, h_res_out);
+}
+
+void RaonModel::run_mhc_aggregate(
+    const bf16_t* stream_bf16,
+    const float* h_pre,
+    bf16_t* branch_in) {
+    mhc_aggregate_token(stream_bf16, cfg_.hidden_size, h_pre, branch_in);
+}
+
+void RaonModel::run_mhc_mix(
+    const bf16_t* stream_bf16,
+    const bf16_t* branch_out,
+    const float* h_post,
+    const float* h_res,
+    bf16_t* stream_out) {
+    mhc_mix_token(stream_bf16, cfg_.hidden_size, branch_out, h_post, h_res, stream_out);
+}
+
+void RaonModel::run_mhc_route_batch(
+    const bf16_t* stream_batch,
+    size_t T,
+    const MhcWeights& w,
+    float* mhc_flat_batch,
+    float* mhc_phi_batch,
+    float* h_pre_batch,
+    float* h_post_batch,
+    float* h_res_batch) {
+    const size_t flat_dim = cfg_.raon_mhc_streams * cfg_.hidden_size;  // 6144
+    const float eps = cfg_.raon_mhc_selector_eps;
+    const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
+
+    // Step 1: Convert & RMS-normalize flat stream batch across tokens (inv folded into flat_f32!)
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            const bf16_t* src = stream_batch + t * flat_dim;
+            float* dst = mhc_flat_batch + t * flat_dim;
+            __m512 sq = _mm512_setzero_ps();
+            for (size_t i = 0; i < flat_dim; i += 16) {
+                const __m512 v = load_bf16_16_as_f32_v(src + i);
+                _mm512_storeu_ps(dst + i, v);
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            const float inv = 1.0f / std::sqrt(hsum_f32_v(sq) / static_cast<float>(flat_dim) + eps);
+            const __m512 vinv = _mm512_set1_ps(inv);
+            for (size_t i = 0; i < flat_dim; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_loadu_ps(dst + i), vinv));
+            }
+        }
+    });
+
+    // Step 2: Single batched Q8RowMajor GEMM for [T, 17]
+    linear_->linear_q8_rowmajor_f32(mhc_flat_batch, w.phi, mhc_phi_batch, T);
+
+    // Step 3: Solve Helmert routing matrices in parallel over T
+    const float post_factor = cfg_.raon_mhc_post_factor;
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            mhc_solve_token_params(
+                mhc_phi_batch + t * 17,
+                w.alpha_pre, w.alpha_post, w.b_pre, w.b_post, w.alpha_z, w.b_z, w.eta,
+                post_factor,
+                h_pre_batch + t * 4,
+                h_post_batch + t * 4,
+                h_res_batch + t * 16);
+        }
+    });
+}
+
+void RaonModel::run_mhc_agg_norm_batch(
+    const bf16_t* stream_batch,
+    size_t T,
+    const float* h_pre_batch,
+    const BF16View& norm_w,
+    bf16_t* branch_in_batch) {
+    const size_t H = cfg_.hidden_size;
+    const size_t S = cfg_.raon_mhc_streams;
+    const float eps = cfg_.rms_norm_eps;
+    const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
+
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            bf16_t* out = branch_in_batch + t * H;
+            mhc_aggregate_token(stream_batch + t * (S * H), H, h_pre_batch + t * 4, out);
+            rms_norm_bf16_to_bf16(out, norm_w.data, out, H, eps);
+        }
+    });
+}
+
+void RaonModel::run_mhc_mix_batch(
+    const bf16_t* stream_batch,
+    const bf16_t* branch_out_batch,
+    size_t T,
+    const float* h_post_batch,
+    const float* h_res_batch,
+    bf16_t* stream_out_batch) {
+    const size_t H = cfg_.hidden_size;
+    const size_t S = cfg_.raon_mhc_streams;
+    const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
+
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            mhc_mix_token(
+                stream_batch + t * (S * H),
+                H,
+                branch_out_batch + t * H,
+                h_post_batch + t * 4,
+                h_res_batch + t * 16,
+                stream_out_batch + t * (S * H));
+        }
+    });
 }
 
 void RaonModel::run_short_conv_step(
@@ -561,6 +778,282 @@ void RaonModel::run_rda_step(
     linear_->linear_q4k(rda_out_buf_.data(), r.o_proj, branch_out, 1);
 }
 
+void RaonModel::run_rda_batch(
+    size_t layer_idx,
+    size_t T,
+    const bf16_t* branch_in_batch,
+    const bf16_t* rda_in_batch,
+    bf16_t* rda_out_batch) {
+    const size_t H = cfg_.hidden_size;
+    const size_t n_heads = cfg_.rda_num_heads;  // 16
+    const size_t hd = cfg_.rda_head_dim;        // 128
+    const size_t proj = n_heads * hd;           // 2048
+    const size_t rda_in_dim = 4 * proj + cfg_.rda_decay_rank;
+
+    if (!use_wy_rda_) {
+        for (size_t t = 0; t < T; ++t) {
+            run_rda_core_step(
+                layer_idx,
+                branch_in_batch + t * H,
+                rda_in_batch + t * rda_in_dim,
+                rda_out_batch + t * proj);
+        }
+        return;
+    }
+
+    const auto& lw = layers_[layer_idx];
+    const auto& r = lw.rda;
+    const size_t decay_rank = cfg_.rda_decay_rank;
+
+    // 1. Batched f_b_proj and b_w_proj across all T tokens
+    std::vector<float> fa_batch(T * decay_rank);
+    for (size_t t = 0; t < T; ++t) {
+        const bf16_t* fa_bf16 = rda_in_batch + t * rda_in_dim + 4 * proj;
+        float* dst = fa_batch.data() + t * decay_rank;
+        for (size_t i = 0; i < decay_rank; ++i) {
+            dst[i] = bf16_to_f32(fa_bf16[i]);
+        }
+    }
+    std::vector<float> decay_batch(T * proj);
+    std::vector<float> bw_batch(T * (2 * n_heads));
+    linear_->linear_q8_rowmajor_f32(fa_batch.data(), r.f_b_proj, decay_batch.data(), T);
+    linear_->linear_bf16_f32(branch_in_batch, r.b_w_proj, bw_batch.data(), T);
+
+    float* conv_base = conv_states_.data() + static_cast<size_t>(lw.rda_state_idx) * (3 * proj * 3);
+    float* state_base = rda_states_.data() + static_cast<size_t>(lw.rda_state_idx) * (n_heads * hd * hd);
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    constexpr size_t kChunk = 16;
+
+    // 2. Head-parallel chunked WY vector-decay RDA (C = 16) + channel-local causal conv1d
+    pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
+        struct WyChunkScratch {
+            alignas(64) float q_c[16][128];
+            alignas(64) float k_c[16][128];
+            alignas(64) float v_c[16][128];
+            alignas(64) float alpha_c[16][128];
+            alignas(64) float gamma[16][128];
+            alignas(64) float k_scaled[16][128];
+            alignas(64) float q_scaled[16][128];
+            alignas(64) float k_tilde[16][128];
+            alignas(64) float P[16][128];
+            alignas(64) float O_state[16][128];
+            alignas(64) float u[16][128];
+            alignas(64) float M[16][16];
+            alignas(64) float A[16][16];
+            float beta_c[16];
+        };
+        auto sc_ptr = std::make_unique<WyChunkScratch>();
+        auto& sc = *sc_ptr;
+
+        auto conv_channel = [](float x_raw, const bf16_t* wc, float* h_hist) noexcept -> float {
+            const float acc =
+                h_hist[0] * bf16_to_f32(wc[0]) +
+                h_hist[1] * bf16_to_f32(wc[1]) +
+                h_hist[2] * bf16_to_f32(wc[2]) +
+                x_raw * bf16_to_f32(wc[3]);
+            h_hist[0] = h_hist[1];
+            h_hist[1] = h_hist[2];
+            h_hist[2] = x_raw;
+            return bf16_to_f32(f32_to_bf16_rne(silu_f32(acc)));
+        };
+
+        for (size_t h = h_begin; h < h_end; ++h) {
+            const size_t h_off = h * hd;
+            const float exp_a = std::exp(r.A_log[h]);
+            float* S = state_base + h * (hd * hd);
+            float* q_conv_h = conv_base + h_off * 3;
+            float* k_conv_h = conv_base + (proj + h_off) * 3;
+            float* v_conv_h = conv_base + (2 * proj + h_off) * 3;
+            const bf16_t* qw = r.q_conv1d.data + h_off * 4;
+            const bf16_t* kw = r.k_conv1d.data + h_off * 4;
+            const bf16_t* vw = r.v_conv1d.data + h_off * 4;
+
+            for (size_t t0 = 0; t0 < T; t0 += kChunk) {
+                const size_t Lc = std::min<size_t>(kChunk, T - t0);
+
+                // Step A: Per-step conv1d, L2 norm, gating & decay for chunk [t0, t0 + Lc)
+                for (size_t c = 0; c < Lc; ++c) {
+                    const size_t t = t0 + c;
+                    const bf16_t* in_t = rda_in_batch + t * rda_in_dim;
+                    const bf16_t* q_raw = in_t + h_off;
+                    const bf16_t* k_raw = in_t + proj + h_off;
+                    const bf16_t* v_raw = in_t + 2 * proj + h_off;
+
+                    double q_sq = 0.0, k_sq = 0.0;
+                    float q_tmp[128], k_tmp[128], v_tmp[128];
+                    for (size_t d = 0; d < hd; ++d) {
+                        const float qv = conv_channel(bf16_to_f32(q_raw[d]), qw + d * 4, q_conv_h + d * 3);
+                        const float kv = conv_channel(bf16_to_f32(k_raw[d]), kw + d * 4, k_conv_h + d * 3);
+                        const float vv = conv_channel(bf16_to_f32(v_raw[d]), vw + d * 4, v_conv_h + d * 3);
+                        q_tmp[d] = qv;
+                        k_tmp[d] = kv;
+                        v_tmp[d] = vv;
+                        q_sq += static_cast<double>(qv) * static_cast<double>(qv);
+                        k_sq += static_cast<double>(kv) * static_cast<double>(kv);
+                    }
+                    const float inv_q = 1.0f / std::sqrt(static_cast<float>(q_sq) + 1e-6f);
+                    const float inv_k = 1.0f / std::sqrt(static_cast<float>(k_sq) + 1e-6f);
+
+                    const float beta_raw = bw_batch[t * (2 * n_heads) + h];
+                    const float rda_delta = bw_batch[t * (2 * n_heads) + n_heads + h];
+                    sc.beta_c[c] = bf16_to_f32(f32_to_bf16_rne(sigmoid_f32(beta_raw)));
+                    const float ratio = std::exp(logsigmoid_f32(beta_raw + rda_delta) - logsigmoid_f32(beta_raw));
+
+                    const float* decay_t = decay_batch.data() + t * proj + h_off;
+                    for (size_t d = 0; d < hd; ++d) {
+                        sc.q_c[c][d] = bf16_to_f32(f32_to_bf16_rne(q_tmp[d] * inv_q)) * q_scale;
+                        sc.k_c[c][d] = bf16_to_f32(f32_to_bf16_rne(k_tmp[d] * inv_k));
+                        sc.v_c[c][d] = bf16_to_f32(f32_to_bf16_rne(v_tmp[d] * ratio));
+
+                        const float scaled = exp_a * (decay_t[d] + r.dt_bias[h_off + d]);
+                        sc.alpha_c[c][d] = std::exp(cfg_.rda_gate_lower_bound * sigmoid_f32(scaled));
+                    }
+                }
+
+                // Step B: Cumulative decay gamma[c] = prod_{i<=c} alpha[i], and S-weighted keys/queries
+                for (size_t c = 0; c < Lc; ++c) {
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        const size_t d = kb * 16;
+                        const __m512 va = _mm512_loadu_ps(&sc.alpha_c[c][d]);
+                        const __m512 vg = (c == 0) ? va : _mm512_mul_ps(_mm512_loadu_ps(&sc.gamma[c - 1][d]), va);
+                        _mm512_storeu_ps(&sc.gamma[c][d], vg);
+                        _mm512_storeu_ps(&sc.k_scaled[c][d], _mm512_mul_ps(_mm512_loadu_ps(&sc.k_c[c][d]), vg));
+                        _mm512_storeu_ps(&sc.q_scaled[c][d], _mm512_mul_ps(_mm512_loadu_ps(&sc.q_c[c][d]), vg));
+                    }
+                }
+
+                // Step C: Batch-project initial state P[c] = S0 * k_scaled[c], O_state[c] = S0 * q_scaled[c]
+                for (size_t v = 0; v < hd; ++v) {
+                    const float* s_row = S + v * hd;
+                    const __m512 s0 = _mm512_loadu_ps(s_row + 0);
+                    const __m512 s1 = _mm512_loadu_ps(s_row + 16);
+                    const __m512 s2 = _mm512_loadu_ps(s_row + 32);
+                    const __m512 s3 = _mm512_loadu_ps(s_row + 48);
+                    const __m512 s4 = _mm512_loadu_ps(s_row + 64);
+                    const __m512 s5 = _mm512_loadu_ps(s_row + 80);
+                    const __m512 s6 = _mm512_loadu_ps(s_row + 96);
+                    const __m512 s7 = _mm512_loadu_ps(s_row + 112);
+
+                    for (size_t c = 0; c < Lc; ++c) {
+                        const float* ks = sc.k_scaled[c];
+                        __m512 pk = _mm512_mul_ps(s0, _mm512_loadu_ps(ks + 0));
+                        pk = _mm512_fmadd_ps(s1, _mm512_loadu_ps(ks + 16), pk);
+                        pk = _mm512_fmadd_ps(s2, _mm512_loadu_ps(ks + 32), pk);
+                        pk = _mm512_fmadd_ps(s3, _mm512_loadu_ps(ks + 48), pk);
+                        pk = _mm512_fmadd_ps(s4, _mm512_loadu_ps(ks + 64), pk);
+                        pk = _mm512_fmadd_ps(s5, _mm512_loadu_ps(ks + 80), pk);
+                        pk = _mm512_fmadd_ps(s6, _mm512_loadu_ps(ks + 96), pk);
+                        pk = _mm512_fmadd_ps(s7, _mm512_loadu_ps(ks + 112), pk);
+                        sc.P[c][v] = hsum_f32_v(pk);
+
+                        const float* qs = sc.q_scaled[c];
+                        __m512 pq = _mm512_mul_ps(s0, _mm512_loadu_ps(qs + 0));
+                        pq = _mm512_fmadd_ps(s1, _mm512_loadu_ps(qs + 16), pq);
+                        pq = _mm512_fmadd_ps(s2, _mm512_loadu_ps(qs + 32), pq);
+                        pq = _mm512_fmadd_ps(s3, _mm512_loadu_ps(qs + 48), pq);
+                        pq = _mm512_fmadd_ps(s4, _mm512_loadu_ps(qs + 64), pq);
+                        pq = _mm512_fmadd_ps(s5, _mm512_loadu_ps(qs + 80), pq);
+                        pq = _mm512_fmadd_ps(s6, _mm512_loadu_ps(qs + 96), pq);
+                        pq = _mm512_fmadd_ps(s7, _mm512_loadu_ps(qs + 112), pq);
+                        sc.O_state[c][v] = hsum_f32_v(pq);
+                    }
+                }
+
+                // Step D: Strictly lower M[i,j] (k-to-k), lower A[i,j] (k-to-q), and k_tilde[j]
+                // Multiplicative step-decay avoids exp(+negative) overflow while keeping G<=0 precision.
+                for (size_t j = 0; j < Lc; ++j) {
+                    __m512 ck[8];
+                    __m512 d_diag = _mm512_setzero_ps();
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        const size_t d = kb * 16;
+                        ck[kb] = _mm512_loadu_ps(&sc.k_c[j][d]);
+                        d_diag = _mm512_fmadd_ps(ck[kb], _mm512_loadu_ps(&sc.q_c[j][d]), d_diag);
+                    }
+                    sc.A[j][j] = hsum_f32_v(d_diag);
+
+                    for (size_t i = j + 1; i < Lc; ++i) {
+                        __m512 acc_m = _mm512_setzero_ps();
+                        __m512 acc_a = _mm512_setzero_ps();
+                        for (size_t kb = 0; kb < 8; ++kb) {
+                            const size_t d = kb * 16;
+                            ck[kb] = _mm512_mul_ps(ck[kb], _mm512_loadu_ps(&sc.alpha_c[i][d]));
+                            acc_m = _mm512_fmadd_ps(ck[kb], _mm512_loadu_ps(&sc.k_c[i][d]), acc_m);
+                            acc_a = _mm512_fmadd_ps(ck[kb], _mm512_loadu_ps(&sc.q_c[i][d]), acc_a);
+                        }
+                        sc.M[i][j] = hsum_f32_v(acc_m);
+                        sc.A[i][j] = hsum_f32_v(acc_a);
+                    }
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        _mm512_storeu_ps(&sc.k_tilde[j][kb * 16], ck[kb]);
+                    }
+                }
+
+                // Step E: Forward substitution for u[0..Lc-1][0..127]
+                for (size_t c = 0; c < Lc; ++c) {
+                    const __m512 vbeta = _mm512_set1_ps(sc.beta_c[c]);
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        const size_t d = kb * 16;
+                        __m512 err = _mm512_sub_ps(
+                            _mm512_loadu_ps(&sc.v_c[c][d]),
+                            _mm512_loadu_ps(&sc.P[c][d]));
+                        for (size_t j = 0; j < c; ++j) {
+                            err = _mm512_fmadd_ps(
+                                _mm512_set1_ps(-sc.M[c][j]),
+                                _mm512_loadu_ps(&sc.u[j][d]),
+                                err);
+                        }
+                        _mm512_storeu_ps(&sc.u[c][d], _mm512_mul_ps(vbeta, err));
+                    }
+                }
+
+                // Step F: Outputs o[c] -> BF16 grid -> o_norm -> sigmoid gate
+                for (size_t c = 0; c < Lc; ++c) {
+                    alignas(64) float out_h[128];
+                    alignas(64) float normed[128];
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        const size_t d = kb * 16;
+                        __m512 acc = _mm512_loadu_ps(&sc.O_state[c][d]);
+                        for (size_t j = 0; j <= c; ++j) {
+                            acc = _mm512_fmadd_ps(
+                                _mm512_set1_ps(sc.A[c][j]),
+                                _mm512_loadu_ps(&sc.u[j][d]),
+                                acc);
+                        }
+                        _mm512_storeu_ps(out_h + d, round_f32_16_bf16_v(acc));
+                    }
+                    rms_norm_f32_to_f32(out_h, r.o_norm.data, normed, hd, cfg_.rms_norm_eps);
+
+                    const size_t t = t0 + c;
+                    const bf16_t* g_raw = rda_in_batch + t * rda_in_dim + 3 * proj + h_off;
+                    bf16_t* dst = rda_out_batch + t * proj + h_off;
+                    for (size_t d = 0; d < hd; ++d) {
+                        const float g = sigmoid_f32(bf16_to_f32(g_raw[d]));
+                        dst[d] = f32_to_bf16_rne(normed[d] * g);
+                    }
+                }
+
+                // Step G: Single state update across chunk: S = S * gamma[Lc-1] + sum_j u[j] * k_tilde[j]^T
+                for (size_t v = 0; v < hd; ++v) {
+                    float* s_row = S + v * hd;
+                    for (size_t kb = 0; kb < 8; ++kb) {
+                        const size_t d = kb * 16;
+                        __m512 s = _mm512_mul_ps(
+                            _mm512_loadu_ps(s_row + d),
+                            _mm512_loadu_ps(&sc.gamma[Lc - 1][d]));
+                        for (size_t j = 0; j < Lc; ++j) {
+                            s = _mm512_fmadd_ps(
+                                _mm512_set1_ps(sc.u[j][v]),
+                                _mm512_loadu_ps(&sc.k_tilde[j][d]),
+                                s);
+                        }
+                        _mm512_storeu_ps(s_row + d, s);
+                    }
+                }
+            }
+        }
+    });
+}
+
 void RaonModel::prepare_mla_q_and_kv(
     const LayerWeights& lw,
     size_t ctx_pos,
@@ -605,16 +1098,16 @@ void RaonModel::run_mla_attn_step(
     const size_t uk_groups = kv_lora / kQ4nxGroup;
     const size_t uv_groups = kv_lora / kQ4nxGroup;
 
-    pool_.parallel_for(n_heads, 8, [&](size_t h_begin, size_t h_end) {
+    pool_.parallel_for(n_heads, 4, [&](size_t h_begin, size_t h_end) {
         std::vector<float> scores(kv_len);
-        float q_abs[512];
-        float q_pe_f[64];
-        float attn_lat[512];
+        alignas(64) float q_abs[512];
+        alignas(64) float q_pe_f[64];
+        alignas(64) float attn_lat[512];
 
         for (size_t h = h_begin; h < h_end; ++h) {
             const bf16_t* qh = q_buf + h * q_hd;
-            for (size_t i = 0; i < qk_pe; ++i) {
-                q_pe_f[i] = bf16_to_f32(qh[qk_nope + i]);
+            for (size_t i = 0; i < qk_pe; i += 16) {
+                _mm512_storeu_ps(q_pe_f + i, load_bf16_16_as_f32_v(qh + qk_nope + i));
             }
 
             // Matrix absorption: q_abs[r] = sum_{d=0..127} q_nope[d] * W_UK[h, d, r]
@@ -626,12 +1119,11 @@ void RaonModel::run_mla_attn_step(
                 const int8_t* uk_row_q = uk_q + d * kv_lora;
                 const float* uk_row_s = uk_s + d * uk_groups;
                 for (size_t g = 0; g < uk_groups; ++g) {
-                    const float coeff = qd * uk_row_s[g];
+                    const __m512 vcoeff = _mm512_set1_ps(qd * uk_row_s[g]);
                     const int8_t* qg = uk_row_q + g * kQ4nxGroup;
                     float* dst_g = q_abs + g * kQ4nxGroup;
-                    for (size_t i = 0; i < kQ4nxGroup; ++i) {
-                        dst_g[i] += coeff * static_cast<float>(qg[i]);
-                    }
+                    _mm512_storeu_ps(dst_g, _mm512_fmadd_ps(vcoeff, load_i8_16_as_f32_v(qg), _mm512_loadu_ps(dst_g)));
+                    _mm512_storeu_ps(dst_g + 16, _mm512_fmadd_ps(vcoeff, load_i8_16_as_f32_v(qg + 16), _mm512_loadu_ps(dst_g + 16)));
                 }
             }
 
@@ -639,14 +1131,16 @@ void RaonModel::run_mla_attn_step(
             float max_score = -INFINITY;
             for (size_t t = 0; t < kv_len; ++t) {
                 const bf16_t* slot = cache_base + t * latent_width;
-                float dot = 0.0f;
-                for (size_t r = 0; r < kv_lora; ++r) {
-                    dot += q_abs[r] * bf16_to_f32(slot[r]);
+                __m512 acc0 = _mm512_setzero_ps();
+                __m512 acc1 = _mm512_setzero_ps();
+                for (size_t r = 0; r < kv_lora; r += 32) {
+                    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_abs + r), load_bf16_16_as_f32_v(slot + r), acc0);
+                    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_abs + r + 16), load_bf16_16_as_f32_v(slot + r + 16), acc1);
                 }
-                for (size_t p = 0; p < qk_pe; ++p) {
-                    dot += q_pe_f[p] * bf16_to_f32(slot[kv_lora + p]);
+                for (size_t p = 0; p < qk_pe; p += 16) {
+                    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_pe_f + p), load_bf16_16_as_f32_v(slot + kv_lora + p), acc0);
                 }
-                const float s = dot * softmax_scale;
+                const float s = hsum_f32_v(_mm512_add_ps(acc0, acc1)) * softmax_scale;
                 scores[t] = s;
                 if (s > max_score) max_score = s;
             }
@@ -665,10 +1159,15 @@ void RaonModel::run_mla_attn_step(
             // Weighted latent context (computed in BF16-consistent probabilities)
             std::memset(attn_lat, 0, sizeof(attn_lat));
             for (size_t t = 0; t < kv_len; ++t) {
-                const float p = bf16_to_f32(f32_to_bf16_rne(scores[t]));
+                const __m512 vp = _mm512_set1_ps(bf16_to_f32(f32_to_bf16_rne(scores[t])));
                 const bf16_t* slot = cache_base + t * latent_width;
-                for (size_t r = 0; r < kv_lora; ++r) {
-                    attn_lat[r] += p * bf16_to_f32(slot[r]);
+                for (size_t r = 0; r < kv_lora; r += 32) {
+                    _mm512_storeu_ps(
+                        attn_lat + r,
+                        _mm512_fmadd_ps(vp, load_bf16_16_as_f32_v(slot + r), _mm512_loadu_ps(attn_lat + r)));
+                    _mm512_storeu_ps(
+                        attn_lat + r + 16,
+                        _mm512_fmadd_ps(vp, load_bf16_16_as_f32_v(slot + r + 16), _mm512_loadu_ps(attn_lat + r + 16)));
                 }
             }
 
@@ -684,11 +1183,9 @@ void RaonModel::run_mla_attn_step(
                 for (size_t g = 0; g < uv_groups; ++g) {
                     const int8_t* qg = uv_row_q + g * kQ4nxGroup;
                     const float* ag = attn_lat + g * kQ4nxGroup;
-                    float sub = 0.0f;
-                    for (size_t i = 0; i < kQ4nxGroup; ++i) {
-                        sub += static_cast<float>(qg[i]) * ag[i];
-                    }
-                    val += sub * uv_row_s[g];
+                    const __m512 d0 = _mm512_mul_ps(load_i8_16_as_f32_v(qg), _mm512_loadu_ps(ag));
+                    const __m512 d1 = _mm512_mul_ps(load_i8_16_as_f32_v(qg + 16), _mm512_loadu_ps(ag + 16));
+                    val += uv_row_s[g] * hsum_f32_v(_mm512_add_ps(d0, d1));
                 }
                 const bf16_t ctx_bf16 = f32_to_bf16_rne(val);
                 const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
@@ -720,43 +1217,469 @@ void RaonModel::run_mla_step(
     linear_->linear_q4k(mla_ctx_buf_.data(), m.o_proj, branch_out, 1);
 }
 
+void RaonModel::run_mla_batch(
+    size_t layer_idx,
+    size_t ctx_start,
+    size_t T,
+    const bf16_t* mla_q_batch,
+    const bf16_t* mla_in_batch,
+    size_t mla_in_dim,
+    size_t g_offset,
+    bf16_t* mla_ctx_batch) {
+    const auto& lw = layers_[layer_idx];
+    const auto& m = lw.mla;
+    const size_t n_heads = cfg_.num_attention_heads;  // 32
+    const size_t kv_lora = cfg_.kv_lora_rank;         // 512
+    const size_t qk_nope = cfg_.qk_nope_head_dim;     // 128
+    const size_t qk_pe = cfg_.qk_rope_head_dim;       // 64
+    const size_t v_dim = cfg_.v_head_dim;             // 128
+    const size_t q_hd = qk_nope + qk_pe;              // 192
+    const size_t q_dim = n_heads * q_hd;              // 6144
+    const size_t ctx_dim = n_heads * v_dim;           // 4096
+    const size_t latent_width = kv_lora + qk_pe;      // 576
+    const bf16_t* cache_base = mla_latent_cache_[lw.mla_cache_idx].data();
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(q_hd));
+
+    const size_t uk_groups = kv_lora / kQ4nxGroup;
+    const size_t uv_groups = kv_lora / kQ4nxGroup;
+    const size_t max_kv = ctx_start + T;
+
+    // Head-outer parallel loop: keeps dequantized W_UK[h] and W_UV[h] (256 KiB each) hot in L2 cache!
+    pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
+        std::vector<float> uk_f32(qk_nope * kv_lora);
+        std::vector<float> uv_f32(v_dim * kv_lora);
+        std::vector<float> q_abs_batch(T * kv_lora);
+        std::vector<float> q_pe_batch(T * qk_pe);
+        std::vector<float> attn_lat_batch(T * kv_lora);
+        std::vector<float> scores(4 * max_kv);
+
+        for (size_t h = h_begin; h < h_end; ++h) {
+            // 1. Dequantize W_UK[h] ONCE into L2-resident FP32
+            const int8_t* uk_q = m.w_uk.q + h * (qk_nope * kv_lora);
+            const float* uk_s = m.w_uk.scale + h * (qk_nope * uk_groups);
+            for (size_t d = 0; d < qk_nope; ++d) {
+                const int8_t* rq = uk_q + d * kv_lora;
+                const float* rs = uk_s + d * uk_groups;
+                float* dst = uk_f32.data() + d * kv_lora;
+                for (size_t g = 0; g < uk_groups; ++g) {
+                    const __m512 vs = _mm512_set1_ps(rs[g]);
+                    const int8_t* qg = rq + g * kQ4nxGroup;
+                    _mm512_storeu_ps(dst + g * kQ4nxGroup, _mm512_mul_ps(vs, load_i8_16_as_f32_v(qg)));
+                    _mm512_storeu_ps(dst + g * kQ4nxGroup + 16, _mm512_mul_ps(vs, load_i8_16_as_f32_v(qg + 16)));
+                }
+            }
+
+            // 2. Absorb Q across all T tokens (4-token batched reuse of uk_f32)
+            std::memset(q_abs_batch.data(), 0, q_abs_batch.size() * sizeof(float));
+            size_t t0 = 0;
+            for (; t0 + 4 <= T; t0 += 4) {
+                const bf16_t* qh0 = mla_q_batch + (t0 + 0) * q_dim + h * q_hd;
+                const bf16_t* qh1 = mla_q_batch + (t0 + 1) * q_dim + h * q_hd;
+                const bf16_t* qh2 = mla_q_batch + (t0 + 2) * q_dim + h * q_hd;
+                const bf16_t* qh3 = mla_q_batch + (t0 + 3) * q_dim + h * q_hd;
+                for (size_t i = 0; i < qk_pe; i += 16) {
+                    _mm512_storeu_ps(q_pe_batch.data() + (t0 + 0) * qk_pe + i, load_bf16_16_as_f32_v(qh0 + qk_nope + i));
+                    _mm512_storeu_ps(q_pe_batch.data() + (t0 + 1) * qk_pe + i, load_bf16_16_as_f32_v(qh1 + qk_nope + i));
+                    _mm512_storeu_ps(q_pe_batch.data() + (t0 + 2) * qk_pe + i, load_bf16_16_as_f32_v(qh2 + qk_nope + i));
+                    _mm512_storeu_ps(q_pe_batch.data() + (t0 + 3) * qk_pe + i, load_bf16_16_as_f32_v(qh3 + qk_nope + i));
+                }
+                float* qa0 = q_abs_batch.data() + (t0 + 0) * kv_lora;
+                float* qa1 = q_abs_batch.data() + (t0 + 1) * kv_lora;
+                float* qa2 = q_abs_batch.data() + (t0 + 2) * kv_lora;
+                float* qa3 = q_abs_batch.data() + (t0 + 3) * kv_lora;
+                for (size_t d = 0; d < qk_nope; ++d) {
+                    const __m512 vq0 = _mm512_set1_ps(bf16_to_f32(qh0[d]));
+                    const __m512 vq1 = _mm512_set1_ps(bf16_to_f32(qh1[d]));
+                    const __m512 vq2 = _mm512_set1_ps(bf16_to_f32(qh2[d]));
+                    const __m512 vq3 = _mm512_set1_ps(bf16_to_f32(qh3[d]));
+                    const float* wu_row = uk_f32.data() + d * kv_lora;
+                    for (size_t r = 0; r < kv_lora; r += 16) {
+                        const __m512 wu = _mm512_loadu_ps(wu_row + r);
+                        _mm512_storeu_ps(qa0 + r, _mm512_fmadd_ps(vq0, wu, _mm512_loadu_ps(qa0 + r)));
+                        _mm512_storeu_ps(qa1 + r, _mm512_fmadd_ps(vq1, wu, _mm512_loadu_ps(qa1 + r)));
+                        _mm512_storeu_ps(qa2 + r, _mm512_fmadd_ps(vq2, wu, _mm512_loadu_ps(qa2 + r)));
+                        _mm512_storeu_ps(qa3 + r, _mm512_fmadd_ps(vq3, wu, _mm512_loadu_ps(qa3 + r)));
+                    }
+                }
+            }
+            for (; t0 < T; ++t0) {
+                const bf16_t* qh = mla_q_batch + t0 * q_dim + h * q_hd;
+                for (size_t i = 0; i < qk_pe; i += 16) {
+                    _mm512_storeu_ps(q_pe_batch.data() + t0 * qk_pe + i, load_bf16_16_as_f32_v(qh + qk_nope + i));
+                }
+                float* qa = q_abs_batch.data() + t0 * kv_lora;
+                for (size_t d = 0; d < qk_nope; ++d) {
+                    const __m512 vq = _mm512_set1_ps(bf16_to_f32(qh[d]));
+                    const float* wu_row = uk_f32.data() + d * kv_lora;
+                    for (size_t r = 0; r < kv_lora; r += 16) {
+                        _mm512_storeu_ps(qa + r, _mm512_fmadd_ps(vq, _mm512_loadu_ps(wu_row + r), _mm512_loadu_ps(qa + r)));
+                    }
+                }
+            }
+
+            // 3. Causal latent attention (4-query shared KV streaming cuts memory traffic 4x)
+            std::memset(attn_lat_batch.data(), 0, attn_lat_batch.size() * sizeof(float));
+            t0 = 0;
+            for (; t0 + 4 <= T; t0 += 4) {
+                const size_t shared_len = ctx_start + t0 + 1;
+                const float* qa0 = q_abs_batch.data() + (t0 + 0) * kv_lora;
+                const float* qa1 = q_abs_batch.data() + (t0 + 1) * kv_lora;
+                const float* qa2 = q_abs_batch.data() + (t0 + 2) * kv_lora;
+                const float* qa3 = q_abs_batch.data() + (t0 + 3) * kv_lora;
+                const float* qp0 = q_pe_batch.data() + (t0 + 0) * qk_pe;
+                const float* qp1 = q_pe_batch.data() + (t0 + 1) * qk_pe;
+                const float* qp2 = q_pe_batch.data() + (t0 + 2) * qk_pe;
+                const float* qp3 = q_pe_batch.data() + (t0 + 3) * qk_pe;
+                float* sc0 = scores.data() + 0 * max_kv;
+                float* sc1 = scores.data() + 1 * max_kv;
+                float* sc2 = scores.data() + 2 * max_kv;
+                float* sc3 = scores.data() + 3 * max_kv;
+
+                float max_s[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                for (size_t s = 0; s < shared_len; ++s) {
+                    const bf16_t* slot = cache_base + s * latent_width;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                    for (size_t r = 0; r < kv_lora; r += 16) {
+                        const __m512 vs = load_bf16_16_as_f32_v(slot + r);
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qa0 + r), vs, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qa1 + r), vs, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qa2 + r), vs, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(qa3 + r), vs, a3);
+                    }
+                    for (size_t p = 0; p < qk_pe; p += 16) {
+                        const __m512 vp = load_bf16_16_as_f32_v(slot + kv_lora + p);
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp0 + p), vp, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp1 + p), vp, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qp2 + p), vp, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(qp3 + p), vp, a3);
+                    }
+                    const float v0 = hsum_f32_v(a0) * softmax_scale;
+                    const float v1 = hsum_f32_v(a1) * softmax_scale;
+                    const float v2 = hsum_f32_v(a2) * softmax_scale;
+                    const float v3 = hsum_f32_v(a3) * softmax_scale;
+                    sc0[s] = v0;
+                    sc1[s] = v1;
+                    sc2[s] = v2;
+                    sc3[s] = v3;
+                    if (v0 > max_s[0]) max_s[0] = v0;
+                    if (v1 > max_s[1]) max_s[1] = v1;
+                    if (v2 > max_s[2]) max_s[2] = v2;
+                    if (v3 > max_s[3]) max_s[3] = v3;
+                }
+
+                // Causal triangle for queries 1..3
+                for (size_t q = 1; q < 4; ++q) {
+                    const float* qaq = q_abs_batch.data() + (t0 + q) * kv_lora;
+                    const float* qpq = q_pe_batch.data() + (t0 + q) * qk_pe;
+                    float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    for (size_t s = shared_len; s < q_len; ++s) {
+                        const bf16_t* slot = cache_base + s * latent_width;
+                        __m512 a = _mm512_setzero_ps();
+                        for (size_t r = 0; r < kv_lora; r += 16) {
+                            a = _mm512_fmadd_ps(_mm512_loadu_ps(qaq + r), load_bf16_16_as_f32_v(slot + r), a);
+                        }
+                        for (size_t p = 0; p < qk_pe; p += 16) {
+                            a = _mm512_fmadd_ps(_mm512_loadu_ps(qpq + p), load_bf16_16_as_f32_v(slot + kv_lora + p), a);
+                        }
+                        const float v = hsum_f32_v(a) * softmax_scale;
+                        scq[s] = v;
+                        if (v > max_s[q]) max_s[q] = v;
+                    }
+                }
+
+                // Softmax & BF16-consistent weight quantization per query
+                for (size_t q = 0; q < 4; ++q) {
+                    float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    double sum_exp = 0.0;
+                    for (size_t s = 0; s < q_len; ++s) {
+                        const float w = std::exp(scq[s] - max_s[q]);
+                        scq[s] = w;
+                        sum_exp += static_cast<double>(w);
+                    }
+                    const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+                    for (size_t s = 0; s < q_len; ++s) {
+                        scq[s] = bf16_to_f32(f32_to_bf16_rne(scq[s] * inv_sum));
+                    }
+                }
+
+                // Shared KV value accumulation across 4 queries
+                float* al0 = attn_lat_batch.data() + (t0 + 0) * kv_lora;
+                float* al1 = attn_lat_batch.data() + (t0 + 1) * kv_lora;
+                float* al2 = attn_lat_batch.data() + (t0 + 2) * kv_lora;
+                float* al3 = attn_lat_batch.data() + (t0 + 3) * kv_lora;
+                for (size_t s = 0; s < shared_len; ++s) {
+                    const bf16_t* slot = cache_base + s * latent_width;
+                    const __m512 p0 = _mm512_set1_ps(sc0[s]);
+                    const __m512 p1 = _mm512_set1_ps(sc1[s]);
+                    const __m512 p2 = _mm512_set1_ps(sc2[s]);
+                    const __m512 p3 = _mm512_set1_ps(sc3[s]);
+                    for (size_t r = 0; r < kv_lora; r += 16) {
+                        const __m512 vs = load_bf16_16_as_f32_v(slot + r);
+                        _mm512_storeu_ps(al0 + r, _mm512_fmadd_ps(p0, vs, _mm512_loadu_ps(al0 + r)));
+                        _mm512_storeu_ps(al1 + r, _mm512_fmadd_ps(p1, vs, _mm512_loadu_ps(al1 + r)));
+                        _mm512_storeu_ps(al2 + r, _mm512_fmadd_ps(p2, vs, _mm512_loadu_ps(al2 + r)));
+                        _mm512_storeu_ps(al3 + r, _mm512_fmadd_ps(p3, vs, _mm512_loadu_ps(al3 + r)));
+                    }
+                }
+                for (size_t q = 1; q < 4; ++q) {
+                    float* alq = attn_lat_batch.data() + (t0 + q) * kv_lora;
+                    const float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    for (size_t s = shared_len; s < q_len; ++s) {
+                        const __m512 pq = _mm512_set1_ps(scq[s]);
+                        const bf16_t* slot = cache_base + s * latent_width;
+                        for (size_t r = 0; r < kv_lora; r += 16) {
+                            _mm512_storeu_ps(alq + r, _mm512_fmadd_ps(pq, load_bf16_16_as_f32_v(slot + r), _mm512_loadu_ps(alq + r)));
+                        }
+                    }
+                }
+            }
+            for (; t0 < T; ++t0) {
+                const size_t q_len = ctx_start + t0 + 1;
+                const float* qa = q_abs_batch.data() + t0 * kv_lora;
+                const float* qp = q_pe_batch.data() + t0 * qk_pe;
+                float* sc = scores.data();
+                float max_s = -INFINITY;
+                for (size_t s = 0; s < q_len; ++s) {
+                    const bf16_t* slot = cache_base + s * latent_width;
+                    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+                    for (size_t r = 0; r < kv_lora; r += 32) {
+                        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(qa + r), load_bf16_16_as_f32_v(slot + r), acc0);
+                        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(qa + r + 16), load_bf16_16_as_f32_v(slot + r + 16), acc1);
+                    }
+                    for (size_t p = 0; p < qk_pe; p += 16) {
+                        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp + p), load_bf16_16_as_f32_v(slot + kv_lora + p), acc0);
+                    }
+                    const float v = hsum_f32_v(_mm512_add_ps(acc0, acc1)) * softmax_scale;
+                    sc[s] = v;
+                    if (v > max_s) max_s = v;
+                }
+                double sum_exp = 0.0;
+                for (size_t s = 0; s < q_len; ++s) {
+                    const float w = std::exp(sc[s] - max_s);
+                    sc[s] = w;
+                    sum_exp += static_cast<double>(w);
+                }
+                const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+                float* al = attn_lat_batch.data() + t0 * kv_lora;
+                for (size_t s = 0; s < q_len; ++s) {
+                    const __m512 wp = _mm512_set1_ps(bf16_to_f32(f32_to_bf16_rne(sc[s] * inv_sum)));
+                    const bf16_t* slot = cache_base + s * latent_width;
+                    for (size_t r = 0; r < kv_lora; r += 32) {
+                        _mm512_storeu_ps(al + r, _mm512_fmadd_ps(wp, load_bf16_16_as_f32_v(slot + r), _mm512_loadu_ps(al + r)));
+                        _mm512_storeu_ps(al + r + 16, _mm512_fmadd_ps(wp, load_bf16_16_as_f32_v(slot + r + 16), _mm512_loadu_ps(al + r + 16)));
+                    }
+                }
+            }
+
+            // 4. Dequantize W_UV[h] ONCE into L2-resident FP32 and project attn_lat_batch -> ctx_out
+            const int8_t* uv_q = m.w_uv.q + h * (v_dim * kv_lora);
+            const float* uv_s = m.w_uv.scale + h * (v_dim * uv_groups);
+            for (size_t d = 0; d < v_dim; ++d) {
+                const int8_t* rq = uv_q + d * kv_lora;
+                const float* rs = uv_s + d * uv_groups;
+                float* dst = uv_f32.data() + d * kv_lora;
+                for (size_t g = 0; g < uv_groups; ++g) {
+                    const __m512 vs = _mm512_set1_ps(rs[g]);
+                    const int8_t* qg = rq + g * kQ4nxGroup;
+                    _mm512_storeu_ps(dst + g * kQ4nxGroup, _mm512_mul_ps(vs, load_i8_16_as_f32_v(qg)));
+                    _mm512_storeu_ps(dst + g * kQ4nxGroup + 16, _mm512_mul_ps(vs, load_i8_16_as_f32_v(qg + 16)));
+                }
+            }
+
+            t0 = 0;
+            for (; t0 + 4 <= T; t0 += 4) {
+                const float* al0 = attn_lat_batch.data() + (t0 + 0) * kv_lora;
+                const float* al1 = attn_lat_batch.data() + (t0 + 1) * kv_lora;
+                const float* al2 = attn_lat_batch.data() + (t0 + 2) * kv_lora;
+                const float* al3 = attn_lat_batch.data() + (t0 + 3) * kv_lora;
+                const bf16_t* gh0 = mla_in_batch + (t0 + 0) * mla_in_dim + g_offset + h * v_dim;
+                const bf16_t* gh1 = mla_in_batch + (t0 + 1) * mla_in_dim + g_offset + h * v_dim;
+                const bf16_t* gh2 = mla_in_batch + (t0 + 2) * mla_in_dim + g_offset + h * v_dim;
+                const bf16_t* gh3 = mla_in_batch + (t0 + 3) * mla_in_dim + g_offset + h * v_dim;
+                bf16_t* dst0 = mla_ctx_batch + (t0 + 0) * ctx_dim + h * v_dim;
+                bf16_t* dst1 = mla_ctx_batch + (t0 + 1) * ctx_dim + h * v_dim;
+                bf16_t* dst2 = mla_ctx_batch + (t0 + 2) * ctx_dim + h * v_dim;
+                bf16_t* dst3 = mla_ctx_batch + (t0 + 3) * ctx_dim + h * v_dim;
+
+                for (size_t d = 0; d < v_dim; ++d) {
+                    const float* uv_row = uv_f32.data() + d * kv_lora;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                    for (size_t r = 0; r < kv_lora; r += 16) {
+                        const __m512 wv = _mm512_loadu_ps(uv_row + r);
+                        a0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(al0 + r), a0);
+                        a1 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(al1 + r), a1);
+                        a2 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(al2 + r), a2);
+                        a3 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(al3 + r), a3);
+                    }
+                    auto apply_gate = [](float val, bf16_t g_raw) noexcept -> bf16_t {
+                        const bf16_t ctx_bf16 = f32_to_bf16_rne(val);
+                        const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(g_raw)));
+                        return f32_to_bf16_rne(bf16_to_f32(ctx_bf16) * bf16_to_f32(gate_bf16));
+                    };
+                    dst0[d] = apply_gate(hsum_f32_v(a0), gh0[d]);
+                    dst1[d] = apply_gate(hsum_f32_v(a1), gh1[d]);
+                    dst2[d] = apply_gate(hsum_f32_v(a2), gh2[d]);
+                    dst3[d] = apply_gate(hsum_f32_v(a3), gh3[d]);
+                }
+            }
+            for (; t0 < T; ++t0) {
+                const float* al = attn_lat_batch.data() + t0 * kv_lora;
+                const bf16_t* gh = mla_in_batch + t0 * mla_in_dim + g_offset + h * v_dim;
+                bf16_t* dst = mla_ctx_batch + t0 * ctx_dim + h * v_dim;
+                for (size_t d = 0; d < v_dim; ++d) {
+                    const float* uv_row = uv_f32.data() + d * kv_lora;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    for (size_t r = 0; r < kv_lora; r += 32) {
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(uv_row + r), _mm512_loadu_ps(al + r), a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(uv_row + r + 16), _mm512_loadu_ps(al + r + 16), a1);
+                    }
+                    const bf16_t ctx_bf16 = f32_to_bf16_rne(hsum_f32_v(_mm512_add_ps(a0, a1)));
+                    const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
+                    dst[d] = f32_to_bf16_rne(bf16_to_f32(ctx_bf16) * bf16_to_f32(gate_bf16));
+                }
+            }
+        }
+    });
+}
+
 void RaonModel::run_ple_gate(
     size_t layer_idx,
     const float* per_layer_vec,
     bf16_t* stream_bf16) {
     const auto& lw = layers_[layer_idx];
-    const size_t H = cfg_.hidden_size;             // 1536
+    const size_t H = cfg_.hidden_size;                // 1536
     const size_t ple = cfg_.per_layer_embedding_dim;  // 256
 
-    std::vector<float> mean_f32(H);
+    float* mean_f32 = ple_mean_buf_.data();
     const bf16_t* s0 = stream_bf16;
     const bf16_t* s1 = stream_bf16 + H;
     const bf16_t* s2 = stream_bf16 + 2 * H;
     const bf16_t* s3 = stream_bf16 + 3 * H;
-    for (size_t d = 0; d < H; ++d) {
+    const __m512 vquarter = _mm512_set1_ps(0.25f);
+    size_t d = 0;
+    for (; d + 16 <= H; d += 16) {
+        const __m512 sum = _mm512_add_ps(
+            _mm512_add_ps(load_bf16_16_as_f32_v(s0 + d), load_bf16_16_as_f32_v(s1 + d)),
+            _mm512_add_ps(load_bf16_16_as_f32_v(s2 + d), load_bf16_16_as_f32_v(s3 + d)));
+        _mm512_storeu_ps(mean_f32 + d, round_f32_16_bf16_v(_mm512_mul_ps(vquarter, sum)));
+    }
+    for (; d < H; ++d) {
         const float m = 0.25f * (bf16_to_f32(s0[d]) + bf16_to_f32(s1[d]) +
                                  bf16_to_f32(s2[d]) + bf16_to_f32(s3[d]));
         mean_f32[d] = bf16_to_f32(f32_to_bf16_rne(m));
     }
 
-    std::vector<float> gated(ple);
-    linear_->linear_q8_rowmajor_f32(mean_f32.data(), lw.ple_gate, gated.data(), 1);
+    float* gated = ple_gated_buf_.data();
+    linear_->linear_q8_rowmajor_f32(mean_f32, lw.ple_gate, gated, 1);
     for (size_t k = 0; k < ple; ++k) {
         gated[k] = bf16_to_f32(f32_to_bf16_rne(gelu_tanh_f32(gated[k]) * per_layer_vec[k]));
     }
 
-    std::vector<float> delta_raw(H);
-    linear_->linear_q8_rowmajor_f32(gated.data(), lw.ple_proj, delta_raw.data(), 1);
+    float* delta_raw = ple_delta_raw_buf_.data();
+    linear_->linear_q8_rowmajor_f32(gated, lw.ple_proj, delta_raw, 1);
 
-    std::vector<bf16_t> delta_bf16(H);
-    rms_norm_f32_to_bf16(delta_raw.data(), lw.ple_out_norm.data, delta_bf16.data(), H, cfg_.rms_norm_eps);
+    bf16_t* delta_bf16 = ple_delta_bf16_buf_.data();
+    rms_norm_f32_to_bf16(delta_raw, lw.ple_out_norm.data, delta_bf16, H, cfg_.rms_norm_eps);
 
-    for (size_t d = 0; d < H; ++d) {
+    for (d = 0; d + 16 <= H; d += 16) {
+        const __m512 dv = load_bf16_16_as_f32_v(delta_bf16 + d);
+        for (size_t s = 0; s < 4; ++s) {
+            bf16_t* ptr = stream_bf16 + s * H + d;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(ptr),
+                pack_f32_16_to_bf16_rne_v(_mm512_add_ps(load_bf16_16_as_f32_v(ptr), dv)));
+        }
+    }
+    for (; d < H; ++d) {
         const float dv = bf16_to_f32(delta_bf16[d]);
         for (size_t s = 0; s < 4; ++s) {
             stream_bf16[s * H + d] = f32_to_bf16_rne(bf16_to_f32(stream_bf16[s * H + d]) + dv);
         }
     }
+}
+
+void RaonModel::run_ple_gate_batch(
+    size_t layer_idx,
+    size_t T,
+    const float* ple_per_layer_batch,
+    size_t L_tot,
+    bf16_t* stream_batch,
+    float* mean_batch,
+    float* gated_batch,
+    float* delta_raw_batch) {
+    const auto& lw = layers_[layer_idx];
+    const size_t H = cfg_.hidden_size;
+    const size_t S = cfg_.raon_mhc_streams;
+    const size_t ple = cfg_.per_layer_embedding_dim;
+    const float eps = cfg_.rms_norm_eps;
+    const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
+
+    // Step 1: Mean across 4 streams per token in AVX-512
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        const __m512 vquarter = _mm512_set1_ps(0.25f);
+        for (size_t t = tb; t < te; ++t) {
+            const bf16_t* st = stream_batch + t * (S * H);
+            const bf16_t* s0 = st;
+            const bf16_t* s1 = st + H;
+            const bf16_t* s2 = st + 2 * H;
+            const bf16_t* s3 = st + 3 * H;
+            float* dst = mean_batch + t * H;
+            for (size_t d = 0; d < H; d += 16) {
+                const __m512 sum = _mm512_add_ps(
+                    _mm512_add_ps(load_bf16_16_as_f32_v(s0 + d), load_bf16_16_as_f32_v(s1 + d)),
+                    _mm512_add_ps(load_bf16_16_as_f32_v(s2 + d), load_bf16_16_as_f32_v(s3 + d)));
+                _mm512_storeu_ps(dst + d, round_f32_16_bf16_v(_mm512_mul_ps(vquarter, sum)));
+            }
+        }
+    });
+
+    // Step 2: Batched ple_gate Q8RowMajor GEMM [T, 256]
+    linear_->linear_q8_rowmajor_f32(mean_batch, lw.ple_gate, gated_batch, T);
+
+    // Step 3: GeLU * per_layer_input across T
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            float* gt = gated_batch + t * ple;
+            const float* pli = ple_per_layer_batch + (t * L_tot + layer_idx) * ple;
+            for (size_t k = 0; k < ple; ++k) {
+                gt[k] = bf16_to_f32(f32_to_bf16_rne(gelu_tanh_f32(gt[k]) * pli[k]));
+            }
+        }
+    });
+
+    // Step 4: Batched ple_proj Q8RowMajor GEMM [T, 1536]
+    linear_->linear_q8_rowmajor_f32(gated_batch, lw.ple_proj, delta_raw_batch, T);
+
+    // Step 5: Out-norm + broadcast residual add across 4 streams in AVX-512
+    pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            const float* raw = delta_raw_batch + t * H;
+            __m512 sq = _mm512_setzero_ps();
+            for (size_t d = 0; d < H; d += 16) {
+                const __m512 v = _mm512_loadu_ps(raw + d);
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            const float inv_rms = 1.0f / std::sqrt(hsum_f32_v(sq) / static_cast<float>(H) + eps);
+            const __m512 vinv = _mm512_set1_ps(inv_rms);
+            bf16_t* st = stream_batch + t * (S * H);
+            for (size_t d = 0; d < H; d += 16) {
+                const __m512 dv = round_f32_16_bf16_v(
+                    _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(raw + d), vinv),
+                                  load_bf16_16_as_f32_v(lw.ple_out_norm.data + d)));
+                for (size_t s = 0; s < 4; ++s) {
+                    bf16_t* ptr = st + s * H + d;
+                    _mm256_storeu_si256(
+                        reinterpret_cast<__m256i*>(ptr),
+                        pack_f32_16_to_bf16_rne_v(_mm512_add_ps(load_bf16_16_as_f32_v(ptr), dv)));
+                }
+            }
+        }
+    });
 }
 
 void RaonModel::compute_ple_token(
@@ -815,12 +1738,21 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
         throw std::runtime_error("Context length exceeded max_context_length");
     }
 
+    using clock = std::chrono::steady_clock;
+    auto ms_since = [](clock::time_point t0, clock::time_point t1) noexcept {
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    const bool prof = profiling_;
+    const auto t_total0 = prof ? clock::now() : clock::time_point{};
+
     const size_t H = cfg_.hidden_size;
     const size_t L_tot = cfg_.num_hidden_layers;
     const size_t ple = cfg_.per_layer_embedding_dim;
     const size_t I = cfg_.intermediate_size;
+    const size_t g_offset = cfg_.q_lora_rank + cfg_.kv_lora_rank + cfg_.qk_rope_head_dim;
 
     // 1. Embedding lookup
+    const auto t_ep0 = prof ? clock::now() : clock::time_point{};
     decode_q8_row_to_bf16(embed_tokens_, token_id, embed_buf_.data());
     if (trace) {
         std::vector<float> tmp(H);
@@ -839,20 +1771,61 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
     for (size_t s = 0; s < cfg_.raon_mhc_streams; ++s) {
         std::memcpy(stream_buf_.data() + s * H, embed_buf_.data(), H * sizeof(bf16_t));
     }
+    if (prof) {
+        profile_.embed_ple_ms += ms_since(t_ep0, clock::now());
+    }
 
     float h_pre[4], h_post[4], h_res[16];
     for (size_t L = 0; L < L_tot; ++L) {
         const auto& lw = layers_[L];
 
         // Attention Raon-mHC site
+        const auto t_m0 = prof ? clock::now() : clock::time_point{};
         run_mhc_route(stream_buf_.data(), lw.attn_mhc, h_pre, h_post, h_res);
         run_mhc_aggregate(stream_buf_.data(), h_pre, branch_in_buf_.data());
         rms_norm_bf16_to_bf16(branch_in_buf_.data(), lw.input_norm.data, branch_in_buf_.data(), H, cfg_.rms_norm_eps);
+        if (prof) profile_.mhc_ms += ms_since(t_m0, clock::now());
+
         if (lw.is_rda) {
-            run_rda_step(L, branch_in_buf_.data(), branch_out_buf_.data());
+            if (!prof) {
+                run_rda_step(L, branch_in_buf_.data(), branch_out_buf_.data());
+            } else {
+                const auto& r = lw.rda;
+                const auto t0 = clock::now();
+                linear_->linear_q4k(branch_in_buf_.data(), r.qkvgf_a_proj, rda_in_proj_buf_.data(), 1);
+                const auto t1 = clock::now();
+                run_rda_core_step(L, branch_in_buf_.data(), rda_in_proj_buf_.data(), rda_out_buf_.data());
+                const auto t2 = clock::now();
+                linear_->linear_q4k(rda_out_buf_.data(), r.o_proj, branch_out_buf_.data(), 1);
+                const auto t3 = clock::now();
+                profile_.rda_qkv_proj_ms += ms_since(t0, t1) + ms_since(t2, t3);
+                profile_.rda_core_ms += ms_since(t1, t2);
+            }
         } else {
-            run_mla_step(L, branch_in_buf_.data(), branch_out_buf_.data());
+            if (!prof) {
+                run_mla_step(L, branch_in_buf_.data(), branch_out_buf_.data());
+            } else {
+                const auto& m = lw.mla;
+                const auto t0 = clock::now();
+                linear_->linear_q4k(branch_in_buf_.data(), m.qkv_a_g_proj, mla_in_proj_buf_.data(), 1);
+                prepare_mla_q_and_kv(lw, static_cast<size_t>(current_ctx_len_), mla_in_proj_buf_.data(), mla_q_lat_buf_.data());
+                linear_->linear_q4k(mla_q_lat_buf_.data(), m.q_b_proj, mla_q_buf_.data(), 1);
+                const auto t1 = clock::now();
+                run_mla_attn_step(
+                    L,
+                    static_cast<size_t>(current_ctx_len_) + 1,
+                    mla_q_buf_.data(),
+                    mla_in_proj_buf_.data() + g_offset,
+                    mla_ctx_buf_.data());
+                const auto t2 = clock::now();
+                linear_->linear_q4k(mla_ctx_buf_.data(), m.o_proj, branch_out_buf_.data(), 1);
+                const auto t3 = clock::now();
+                profile_.mla_proj_ms += ms_since(t0, t1) + ms_since(t2, t3);
+                profile_.mla_attn_ms += ms_since(t1, t2);
+            }
         }
+
+        const auto t_m1 = prof ? clock::now() : clock::time_point{};
         run_mhc_mix(stream_buf_.data(), branch_out_buf_.data(), h_post, h_res, stream_next_buf_.data());
         stream_buf_.swap(stream_next_buf_);
 
@@ -860,7 +1833,9 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
         run_mhc_route(stream_buf_.data(), lw.mlp_mhc, h_pre, h_post, h_res);
         run_mhc_aggregate(stream_buf_.data(), h_pre, branch_in_buf_.data());
         rms_norm_bf16_to_bf16(branch_in_buf_.data(), lw.post_attn_norm.data, branch_in_buf_.data(), H, cfg_.rms_norm_eps);
+        if (prof) profile_.mhc_ms += ms_since(t_m1, clock::now());
 
+        const auto t_mlp0 = prof ? clock::now() : clock::time_point{};
         linear_->linear_q4k(branch_in_buf_.data(), lw.mlp_gate_up, mlp_gate_up_buf_.data(), 1);
         for (size_t i = 0; i < I; ++i) {
             const float g = silu_f32(bf16_to_f32(mlp_gate_up_buf_[i]));
@@ -868,12 +1843,17 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
             mlp_act_buf_[i] = f32_to_bf16_rne(g * u);
         }
         linear_->linear_q4k(mlp_act_buf_.data(), lw.mlp_down, branch_out_buf_.data(), 1);
+        if (prof) profile_.mlp_ms += ms_since(t_mlp0, clock::now());
 
+        const auto t_m2 = prof ? clock::now() : clock::time_point{};
         run_mhc_mix(stream_buf_.data(), branch_out_buf_.data(), h_post, h_res, stream_next_buf_.data());
         stream_buf_.swap(stream_next_buf_);
+        if (prof) profile_.mhc_ms += ms_since(t_m2, clock::now());
 
         // Layer-level PLE input gate (after MLP mHC mix)
+        const auto t_p0 = prof ? clock::now() : clock::time_point{};
         run_ple_gate(L, ple_per_layer_buf_.data() + L * ple, stream_buf_.data());
+        if (prof) profile_.ple_gate_ms += ms_since(t_p0, clock::now());
 
         if (trace && (L == 0 || L == 3 || L == 11 || L == 23)) {
             std::vector<float> tmp(cfg_.raon_mhc_streams * H);
@@ -886,10 +1866,22 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
     ++current_ctx_len_;
 
     if (!emit_logits) {
+        if (prof) {
+            profile_.last_tokens += 1;
+            profile_.total_ms += ms_since(t_total0, clock::now());
+        }
         return nullptr;
     }
 
-    return compute_final_logits(stream_buf_.data(), trace);
+    const auto t_lm0 = prof ? clock::now() : clock::time_point{};
+    const bf16_t* out = compute_final_logits(stream_buf_.data(), trace);
+    if (prof) {
+        const auto t_end = clock::now();
+        profile_.lm_head_ms += ms_since(t_lm0, t_end);
+        profile_.last_tokens += 1;
+        profile_.total_ms += ms_since(t_total0, t_end);
+    }
+    return out;
 }
 
 const bf16_t* RaonModel::prefill(
@@ -903,6 +1895,13 @@ const bf16_t* RaonModel::prefill(
     if (count == 1) {
         return step_token(tokens[0], true, trace);
     }
+
+    using clock = std::chrono::steady_clock;
+    auto ms_since = [](clock::time_point t0, clock::time_point t1) noexcept {
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    const bool prof = profiling_;
+    const auto t_total0 = prof ? clock::now() : clock::time_point{};
 
     constexpr size_t kChunkTokens = 512;
     const size_t H = cfg_.hidden_size;
@@ -936,9 +1935,14 @@ const bf16_t* RaonModel::prefill(
     std::vector<bf16_t> mla_ctx_batch(first_chunk * mla_ctx_dim);
     std::vector<bf16_t> mlp_gate_up_batch(first_chunk * 2 * I);
     std::vector<bf16_t> mlp_act_batch(first_chunk * I);
+    std::vector<float> mhc_flat_batch(first_chunk * S * H);
+    std::vector<float> mhc_phi_batch(first_chunk * 17);
     std::vector<float> h_pre_batch(first_chunk * 4);
     std::vector<float> h_post_batch(first_chunk * 4);
     std::vector<float> h_res_batch(first_chunk * 16);
+    std::vector<float> ple_mean_batch(first_chunk * H);
+    std::vector<float> ple_gated_batch(first_chunk * ple);
+    std::vector<float> ple_delta_raw_batch(first_chunk * H);
 
     const bf16_t* final_logits = nullptr;
 
@@ -946,11 +1950,15 @@ const bf16_t* RaonModel::prefill(
         const size_t T = std::min(kChunkTokens, count - pos);
         const bool is_last_chunk = (pos + T == count);
         const size_t ctx_start = static_cast<size_t>(current_ctx_len_);
+        const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
 
         // 1. Embeddings + batched PLE projection
-        for (size_t t = 0; t < T; ++t) {
-            decode_q8_row_to_bf16(embed_tokens_, tokens[pos + t], embed_batch.data() + t * H);
-        }
+        const auto t_ep0 = prof ? clock::now() : clock::time_point{};
+        pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+            for (size_t t = tb; t < te; ++t) {
+                decode_q8_row_to_bf16(embed_tokens_, tokens[pos + t], embed_batch.data() + t * H);
+            }
+        });
         if (trace && is_last_chunk) {
             const bf16_t* last_emb = embed_batch.data() + (T - 1) * H;
             std::vector<float> tmp(H);
@@ -959,17 +1967,20 @@ const bf16_t* RaonModel::prefill(
         }
 
         linear_->linear_q4k(embed_batch.data(), ple_emb_proj_, ple_proj_batch.data(), T);
-        for (size_t t = 0; t < T; ++t) {
-            compute_ple_token(
-                tokens[pos + t],
-                ple_proj_batch.data() + t * (L_tot * ple),
-                ple_per_layer_batch.data() + t * (L_tot * ple));
-            bf16_t* dst_stream = stream_batch.data() + t * (S * H);
-            const bf16_t* emb_t = embed_batch.data() + t * H;
-            for (size_t s = 0; s < S; ++s) {
-                std::memcpy(dst_stream + s * H, emb_t, H * sizeof(bf16_t));
+        pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+            for (size_t t = tb; t < te; ++t) {
+                compute_ple_token(
+                    tokens[pos + t],
+                    ple_proj_batch.data() + t * (L_tot * ple),
+                    ple_per_layer_batch.data() + t * (L_tot * ple));
+                bf16_t* dst_stream = stream_batch.data() + t * (S * H);
+                const bf16_t* emb_t = embed_batch.data() + t * H;
+                for (size_t s = 0; s < S; ++s) {
+                    std::memcpy(dst_stream + s * H, emb_t, H * sizeof(bf16_t));
+                }
             }
-        }
+        });
+        if (prof) profile_.embed_ple_ms += ms_since(t_ep0, clock::now());
         if (trace && is_last_chunk) {
             trace("per_layer_inputs", ple_per_layer_batch.data() + (T - 1) * (L_tot * ple), L_tot * ple);
         }
@@ -979,89 +1990,98 @@ const bf16_t* RaonModel::prefill(
             const auto& lw = layers_[L];
 
             // Attention mHC route + aggregate + input RMSNorm
-            for (size_t t = 0; t < T; ++t) {
-                const bf16_t* st = stream_batch.data() + t * (S * H);
-                float* hpre = h_pre_batch.data() + t * 4;
-                run_mhc_route(st, lw.attn_mhc, hpre, h_post_batch.data() + t * 4, h_res_batch.data() + t * 16);
-                run_mhc_aggregate(st, hpre, branch_in_batch.data() + t * H);
-                rms_norm_bf16_to_bf16(
-                    branch_in_batch.data() + t * H, lw.input_norm.data,
-                    branch_in_batch.data() + t * H, H, cfg_.rms_norm_eps);
-            }
+            const auto t_m0 = prof ? clock::now() : clock::time_point{};
+            run_mhc_route_batch(
+                stream_batch.data(), T, lw.attn_mhc,
+                mhc_flat_batch.data(), mhc_phi_batch.data(),
+                h_pre_batch.data(), h_post_batch.data(), h_res_batch.data());
+            run_mhc_agg_norm_batch(
+                stream_batch.data(), T, h_pre_batch.data(), lw.input_norm, branch_in_batch.data());
+            if (prof) profile_.mhc_ms += ms_since(t_m0, clock::now());
 
             if (lw.is_rda) {
+                const auto t0 = prof ? clock::now() : clock::time_point{};
                 linear_->linear_q4k(branch_in_batch.data(), lw.rda.qkvgf_a_proj, rda_in_batch.data(), T);
-                for (size_t t = 0; t < T; ++t) {
-                    run_rda_core_step(
-                        L,
-                        branch_in_batch.data() + t * H,
-                        rda_in_batch.data() + t * rda_in_dim,
-                        rda_out_batch.data() + t * rda_proj);
-                }
+                const auto t1 = prof ? clock::now() : clock::time_point{};
+                run_rda_batch(L, T, branch_in_batch.data(), rda_in_batch.data(), rda_out_batch.data());
+                const auto t2 = prof ? clock::now() : clock::time_point{};
                 linear_->linear_q4k(rda_out_batch.data(), lw.rda.o_proj, branch_out_batch.data(), T);
+                if (prof) {
+                    const auto t3 = clock::now();
+                    profile_.rda_qkv_proj_ms += ms_since(t0, t1) + ms_since(t2, t3);
+                    profile_.rda_core_ms += ms_since(t1, t2);
+                }
             } else {
+                const auto t0 = prof ? clock::now() : clock::time_point{};
                 linear_->linear_q4k(branch_in_batch.data(), lw.mla.qkv_a_g_proj, mla_in_batch.data(), T);
-                for (size_t t = 0; t < T; ++t) {
-                    prepare_mla_q_and_kv(
-                        lw, ctx_start + t,
-                        mla_in_batch.data() + t * mla_in_dim,
-                        mla_q_lat_batch.data() + t * q_lora);
-                }
+                pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+                    for (size_t t = tb; t < te; ++t) {
+                        prepare_mla_q_and_kv(
+                            lw, ctx_start + t,
+                            mla_in_batch.data() + t * mla_in_dim,
+                            mla_q_lat_batch.data() + t * q_lora);
+                    }
+                });
                 linear_->linear_q4k(mla_q_lat_batch.data(), lw.mla.q_b_proj, mla_q_batch.data(), T);
-                for (size_t t = 0; t < T; ++t) {
-                    run_mla_attn_step(
-                        L,
-                        ctx_start + t + 1,
-                        mla_q_batch.data() + t * mla_q_dim,
-                        mla_in_batch.data() + t * mla_in_dim + mla_g_off,
-                        mla_ctx_batch.data() + t * mla_ctx_dim);
-                }
+                const auto t1 = prof ? clock::now() : clock::time_point{};
+                run_mla_batch(
+                    L, ctx_start, T,
+                    mla_q_batch.data(), mla_in_batch.data(), mla_in_dim, mla_g_off,
+                    mla_ctx_batch.data());
+                const auto t2 = prof ? clock::now() : clock::time_point{};
                 linear_->linear_q4k(mla_ctx_batch.data(), lw.mla.o_proj, branch_out_batch.data(), T);
+                if (prof) {
+                    const auto t3 = clock::now();
+                    profile_.mla_proj_ms += ms_since(t0, t1) + ms_since(t2, t3);
+                    profile_.mla_attn_ms += ms_since(t1, t2);
+                }
             }
 
             // Attention mHC mix + MLP mHC route + aggregate + post_attn RMSNorm
-            for (size_t t = 0; t < T; ++t) {
-                run_mhc_mix(
-                    stream_batch.data() + t * (S * H),
-                    branch_out_batch.data() + t * H,
-                    h_post_batch.data() + t * 4,
-                    h_res_batch.data() + t * 16,
-                    stream_next_batch.data() + t * (S * H));
-                const bf16_t* st = stream_next_batch.data() + t * (S * H);
-                float* hpre = h_pre_batch.data() + t * 4;
-                run_mhc_route(st, lw.mlp_mhc, hpre, h_post_batch.data() + t * 4, h_res_batch.data() + t * 16);
-                run_mhc_aggregate(st, hpre, branch_in_batch.data() + t * H);
-                rms_norm_bf16_to_bf16(
-                    branch_in_batch.data() + t * H, lw.post_attn_norm.data,
-                    branch_in_batch.data() + t * H, H, cfg_.rms_norm_eps);
-            }
+            const auto t_m1 = prof ? clock::now() : clock::time_point{};
+            run_mhc_mix_batch(
+                stream_batch.data(), branch_out_batch.data(), T,
+                h_post_batch.data(), h_res_batch.data(), stream_next_batch.data());
             stream_batch.swap(stream_next_batch);
 
-            // Batched MLP Gate+Up -> SwiGLU -> Batched MLP Down
+            run_mhc_route_batch(
+                stream_batch.data(), T, lw.mlp_mhc,
+                mhc_flat_batch.data(), mhc_phi_batch.data(),
+                h_pre_batch.data(), h_post_batch.data(), h_res_batch.data());
+            run_mhc_agg_norm_batch(
+                stream_batch.data(), T, h_pre_batch.data(), lw.post_attn_norm, branch_in_batch.data());
+            if (prof) profile_.mhc_ms += ms_since(t_m1, clock::now());
+
+            // Batched MLP Gate+Up -> parallel SwiGLU -> Batched MLP Down
+            const auto t_mlp0 = prof ? clock::now() : clock::time_point{};
             linear_->linear_q4k(branch_in_batch.data(), lw.mlp_gate_up, mlp_gate_up_batch.data(), T);
-            for (size_t t = 0; t < T; ++t) {
-                const bf16_t* gu = mlp_gate_up_batch.data() + t * (2 * I);
-                bf16_t* act = mlp_act_batch.data() + t * I;
-                for (size_t i = 0; i < I; ++i) {
-                    const float g = silu_f32(bf16_to_f32(gu[i]));
-                    const float u = bf16_to_f32(gu[I + i]);
-                    act[i] = f32_to_bf16_rne(g * u);
+            pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+                for (size_t t = tb; t < te; ++t) {
+                    const bf16_t* gu = mlp_gate_up_batch.data() + t * (2 * I);
+                    bf16_t* act = mlp_act_batch.data() + t * I;
+                    for (size_t i = 0; i < I; ++i) {
+                        const float g = silu_f32(bf16_to_f32(gu[i]));
+                        const float u = bf16_to_f32(gu[I + i]);
+                        act[i] = f32_to_bf16_rne(g * u);
+                    }
                 }
-            }
+            });
             linear_->linear_q4k(mlp_act_batch.data(), lw.mlp_down, branch_out_batch.data(), T);
+            if (prof) profile_.mlp_ms += ms_since(t_mlp0, clock::now());
 
             // MLP mHC mix + PLE gate
-            for (size_t t = 0; t < T; ++t) {
-                bf16_t* next_st = stream_next_batch.data() + t * (S * H);
-                run_mhc_mix(
-                    stream_batch.data() + t * (S * H),
-                    branch_out_batch.data() + t * H,
-                    h_post_batch.data() + t * 4,
-                    h_res_batch.data() + t * 16,
-                    next_st);
-                run_ple_gate(L, ple_per_layer_batch.data() + (t * L_tot + L) * ple, next_st);
-            }
+            const auto t_m2 = prof ? clock::now() : clock::time_point{};
+            run_mhc_mix_batch(
+                stream_batch.data(), branch_out_batch.data(), T,
+                h_post_batch.data(), h_res_batch.data(), stream_next_batch.data());
             stream_batch.swap(stream_next_batch);
+            if (prof) profile_.mhc_ms += ms_since(t_m2, clock::now());
+
+            const auto t_p0 = prof ? clock::now() : clock::time_point{};
+            run_ple_gate_batch(
+                L, T, ple_per_layer_batch.data(), L_tot, stream_batch.data(),
+                ple_mean_batch.data(), ple_gated_batch.data(), ple_delta_raw_batch.data());
+            if (prof) profile_.ple_gate_ms += ms_since(t_p0, clock::now());
 
             if (trace && is_last_chunk && (L == 0 || L == 3 || L == 11 || L == 23)) {
                 const bf16_t* last_st = stream_batch.data() + (T - 1) * (S * H);
@@ -1075,8 +2095,14 @@ const bf16_t* RaonModel::prefill(
         current_ctx_len_ += static_cast<int32_t>(T);
 
         if (is_last_chunk) {
+            const auto t_lm0 = prof ? clock::now() : clock::time_point{};
             final_logits = compute_final_logits(stream_batch.data() + (T - 1) * (S * H), trace);
+            if (prof) profile_.lm_head_ms += ms_since(t_lm0, clock::now());
         }
+    }
+    if (prof) {
+        profile_.last_tokens += count;
+        profile_.total_ms += ms_since(t_total0, clock::now());
     }
     return final_logits;
 }

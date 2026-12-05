@@ -65,6 +65,30 @@ public:
     void update_max_length(uint32_t max_length);
     int32_t get_current_context_length() const noexcept { return current_ctx_len_; }
 
+    /// Toggle WY chunk-parallel vector-decay RDA kernel during prefill (default true).
+    void set_use_wy_rda(bool enable) noexcept { use_wy_rda_ = enable; }
+    bool use_wy_rda() const noexcept { return use_wy_rda_; }
+
+    struct RaonProfileStats {
+        size_t last_tokens = 0;
+        double total_ms = 0.0;
+        double embed_ple_ms = 0.0;
+        double mhc_ms = 0.0;
+        double rda_qkv_proj_ms = 0.0;
+        double rda_core_ms = 0.0;
+        double mla_proj_ms = 0.0;
+        double mla_attn_ms = 0.0;
+        double mlp_ms = 0.0;
+        double ple_gate_ms = 0.0;
+        double lm_head_ms = 0.0;
+        NpuTimingStats npu;
+    };
+
+    void set_profiling(bool enable) noexcept { profiling_ = enable; }
+    bool is_profiling() const noexcept { return profiling_; }
+    void reset_profile() noexcept;
+    RaonProfileStats profile_stats() const noexcept;
+
     /// Prefill `tokens` and return pointer to BF16 logits (`vocab_size` elements) for the last token.
     const bf16_t* prefill(const int32_t* tokens, size_t count, const LayerTraceCallback& trace = nullptr);
 
@@ -203,6 +227,58 @@ private:
         const float* per_layer_vec,
         bf16_t* stream_bf16);
 
+    void run_mhc_route_batch(
+        const bf16_t* stream_batch,
+        size_t T,
+        const MhcWeights& w,
+        float* mhc_flat_batch,
+        float* mhc_phi_batch,
+        float* h_pre_batch,
+        float* h_post_batch,
+        float* h_res_batch);
+
+    void run_mhc_agg_norm_batch(
+        const bf16_t* stream_batch,
+        size_t T,
+        const float* h_pre_batch,
+        const BF16View& norm_w,
+        bf16_t* branch_in_batch);
+
+    void run_mhc_mix_batch(
+        const bf16_t* stream_batch,
+        const bf16_t* branch_out_batch,
+        size_t T,
+        const float* h_post_batch,
+        const float* h_res_batch,
+        bf16_t* stream_out_batch);
+
+    void run_rda_batch(
+        size_t layer_idx,
+        size_t T,
+        const bf16_t* branch_in_batch,
+        const bf16_t* rda_in_batch,
+        bf16_t* rda_out_batch);
+
+    void run_mla_batch(
+        size_t layer_idx,
+        size_t ctx_start,
+        size_t T,
+        const bf16_t* mla_q_batch,
+        const bf16_t* mla_in_batch,
+        size_t mla_in_dim,
+        size_t g_offset,
+        bf16_t* mla_ctx_batch);
+
+    void run_ple_gate_batch(
+        size_t layer_idx,
+        size_t T,
+        const float* ple_per_layer_batch,
+        size_t L_tot,
+        bf16_t* stream_batch,
+        float* mean_batch,
+        float* gated_batch,
+        float* delta_raw_batch);
+
     void compute_ple_token(
         int32_t token_id,
         const bf16_t* ple_proj_tok,
@@ -267,6 +343,15 @@ private:
     std::vector<bf16_t> mlp_gate_up_buf_;
     std::vector<bf16_t> mlp_act_buf_;
     std::vector<float> mhc_phi_buf_;
+    std::vector<float> mhc_flat_buf_;
+    std::vector<float> ple_mean_buf_;
+    std::vector<float> ple_gated_buf_;
+    std::vector<float> ple_delta_raw_buf_;
+    std::vector<bf16_t> ple_delta_bf16_buf_;
+
+    bool use_wy_rda_ = true;
+    bool profiling_ = false;
+    RaonProfileStats profile_{};
 };
 
 }  // namespace raon

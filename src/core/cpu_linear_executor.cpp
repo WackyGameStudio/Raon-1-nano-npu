@@ -191,6 +191,20 @@ void CpuAvx512LinearExecutor::linear_q4k(
     for (size_t i = 0; i < x_f32.size(); ++i) {
         x_f32[i] = bf16_to_f32(x[i]);
     }
+    if (m_tokens >= 8 && w.p_blocks < pool_.num_threads()) {
+        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+        pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
+            compute_q4k_pblock_range(
+                x_f32.data() + tb * w.cols,
+                te - tb,
+                w.cols,
+                w,
+                y + tb * w.rows,
+                0,
+                w.p_blocks);
+        });
+        return;
+    }
     const size_t grain = std::max<size_t>(1, w.p_blocks / (pool_.num_threads() * 2));
     pool_.parallel_for(w.p_blocks, grain, [&](size_t pb, size_t pe) {
         compute_q4k_pblock_range(x_f32.data(), m_tokens, w.cols, w, y, pb, pe);
@@ -203,6 +217,20 @@ void CpuAvx512LinearExecutor::linear_q8_npu(
     for (size_t i = 0; i < x_f32.size(); ++i) {
         x_f32[i] = bf16_to_f32(x[i]);
     }
+    if (m_tokens >= 8 && w.p_blocks < pool_.num_threads()) {
+        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+        pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
+            compute_q8_npu_pblock_range(
+                x_f32.data() + tb * w.cols,
+                te - tb,
+                w.cols,
+                w,
+                y + tb * w.rows,
+                0,
+                w.p_blocks);
+        });
+        return;
+    }
     const size_t grain = std::max<size_t>(4, w.p_blocks / (pool_.num_threads() * 4));
     pool_.parallel_for(w.p_blocks, grain, [&](size_t pb, size_t pe) {
         compute_q8_npu_pblock_range(x_f32.data(), m_tokens, w.cols, w, y, pb, pe);
@@ -212,6 +240,30 @@ void CpuAvx512LinearExecutor::linear_q8_npu(
 void CpuAvx512LinearExecutor::linear_q8_rowmajor_f32(
     const float* x, const Q8RowMajorView& w, float* y, size_t m_tokens) {
     const size_t groups = w.cols / kQ4nxGroup;
+    if (m_tokens >= 8 && w.rows < 64) {
+        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+        pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
+            for (size_t tok = tb; tok < te; ++tok) {
+                const float* xr = x + tok * w.cols;
+                float* yr = y + tok * w.rows;
+                for (size_t r = 0; r < w.rows; ++r) {
+                    const int8_t* qr = w.q + r * w.cols;
+                    const float* sr = w.scale + r * groups;
+                    float sum = 0.0f;
+                    for (size_t g = 0; g < groups; ++g) {
+                        const int8_t* qg = qr + g * kQ4nxGroup;
+                        const float* xg = xr + g * kQ4nxGroup;
+                        const __m512 d0 = _mm512_mul_ps(load_i8_16_as_f32(qg), _mm512_loadu_ps(xg));
+                        const __m512 d1 = _mm512_mul_ps(load_i8_16_as_f32(qg + 16), _mm512_loadu_ps(xg + 16));
+                        sum += sr[g] * hsum_f32(_mm512_add_ps(d0, d1));
+                    }
+                    yr[r] = sum;
+                }
+            }
+        });
+        return;
+    }
+
     const size_t grain = w.rows >= 64 ? std::max<size_t>(8, w.rows / (pool_.num_threads() * 2)) : w.rows;
 
     pool_.parallel_for(w.rows, grain, [&](size_t r_begin, size_t r_end) {
@@ -239,6 +291,30 @@ void CpuAvx512LinearExecutor::linear_bf16_f32(
     const bf16_t* x, const BF16View& w, float* y, size_t m_tokens) {
     const size_t cols = w.cols;
     const size_t rows = w.rows;
+    if (m_tokens >= 8 && rows < 64) {
+        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+        pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
+            for (size_t tok = tb; tok < te; ++tok) {
+                const bf16_t* xr = x + tok * cols;
+                float* yr = y + tok * rows;
+                for (size_t r = 0; r < rows; ++r) {
+                    const bf16_t* wr = w.data + r * cols;
+                    __m512 acc = _mm512_setzero_ps();
+                    size_t c = 0;
+                    for (; c + 16 <= cols; c += 16) {
+                        acc = _mm512_fmadd_ps(load_bf16_16_as_f32(xr + c), load_bf16_16_as_f32(wr + c), acc);
+                    }
+                    float sum = hsum_f32(acc);
+                    for (; c < cols; ++c) {
+                        sum += bf16_to_f32(xr[c]) * bf16_to_f32(wr[c]);
+                    }
+                    yr[r] = sum;
+                }
+            }
+        });
+        return;
+    }
+
     const size_t grain = rows >= 64 ? std::max<size_t>(8, rows / (pool_.num_threads() * 2)) : rows;
 
     pool_.parallel_for(rows, grain, [&](size_t r_begin, size_t r_end) {

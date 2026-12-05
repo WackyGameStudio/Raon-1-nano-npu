@@ -42,6 +42,8 @@ public:
 
     bool is_npu_active() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
+    NpuTimingStats npu_timing_stats() const noexcept override;
+    void reset_npu_timing() noexcept override;
 
     void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
