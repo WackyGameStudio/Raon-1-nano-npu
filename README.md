@@ -107,7 +107,7 @@
 ### 0. 사전 빌드 릴리즈로 바로 실행 (컴파일 · 가중치 변환 불필요)
 Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드나 가중치 변환 없이 바로 실행할 수 있습니다.
 
-1. GitHub Releases에서 **`raon1-nano-npu-v2.0.1-win-x64-npu2.zip`** 다운로드 후 압축 해제
+1. GitHub Releases에서 **`raon1-nano-npu-v2.0.2-win-x64-npu2.zip`** 다운로드 후 압축 해제
 2. 압축 해제한 폴더에서 [WackyGameStudio/Raon-1-nano-NPU2](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) 양자화 모델 다운로드 및 실행:
    ```powershell
    # 1) Q4NX 모델 자동 다운로드 (최초 1회, 약 3.15 GiB)

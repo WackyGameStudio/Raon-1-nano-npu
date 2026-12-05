@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -32,7 +33,7 @@ Pre-quantized `Q4NX` checkpoint of [`KRAFTON/Raon-1-nano`](https://huggingface.c
 
 ## One-Click Download & Serve (`flm.exe v1.0.14+`)
 
-1. Download the prebuilt Windows extension bundle from GitHub Releases (`raon1-nano-npu-v2.0.0-win-x64-npu2.zip`) and extract it.
+1. Download the prebuilt Windows extension bundle from GitHub Releases (`raon1-nano-npu-v2.0.2-win-x64-npu2.zip`) and extract it.
 2. Download weights via `flm`:
    ```powershell
    flm.exe --model-extension .\\extension.json pull raon1-nano:3.1b
@@ -65,12 +66,42 @@ def validate_model_dir(model_dir: Path) -> tuple[list[Path], int]:
     return upload_paths, total_bytes
 
 
-def update_catalog(catalog_path: Path, repo_id: str, total_bytes: int | None) -> None:
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def update_catalog(
+    catalog_path: Path,
+    repo_id: str,
+    total_bytes: int | None,
+    model_dir: Path | None = None,
+) -> None:
     data = json.loads(catalog_path.read_text(encoding="utf-8"))
     entry = data["models"]["raon1-nano"]["3.1b"]
     entry["url"] = f"https://huggingface.co/{repo_id}"
     entry["file_url"] = f"https://huggingface.co/api/models/{repo_id}/tree/main"
-    if total_bytes is not None:
+    if model_dir is not None and model_dir.is_dir():
+        file_records = []
+        for fname in entry["files"]:
+            p = model_dir / fname
+            if not p.is_file():
+                raise FileNotFoundError(f"Missing catalog file in {model_dir}: {fname}")
+            file_records.append(
+                {
+                    "path": fname,
+                    "size": p.stat().st_size,
+                    "sha256": sha256_file(p),
+                }
+            )
+        entry["file_records"] = file_records
+        catalog_bytes = sum(r["size"] for r in file_records)
+        entry["size"] = catalog_bytes
+        entry["footprint"] = round(catalog_bytes / (1024**3) + 0.5, 2)
+    elif total_bytes is not None:
         entry["size"] = total_bytes
         entry["footprint"] = round(total_bytes / (1024**3) + 0.5, 2)
     catalog_path.write_text(
@@ -178,7 +209,12 @@ def main() -> int:
         print(f"[publish_hf] Upload complete: https://huggingface.co/{args.repo_id}")
 
     if args.update_catalog or args.update_catalog_only:
-        update_catalog(args.catalog, args.repo_id, total_bytes)
+        update_catalog(
+            args.catalog,
+            args.repo_id,
+            total_bytes,
+            args.model_dir if args.model_dir.exists() else None,
+        )
         print(f"[publish_hf] Updated {args.catalog} for repo {args.repo_id}")
         print(
             "[publish_hf] Rebuild (`cmake --build build --config Release`) or rerun "
