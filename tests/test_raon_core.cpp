@@ -697,7 +697,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench] [--test-long-ctx]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench] [--test-long-ctx] [--test-prefix-cache]\n";
         return 1;
     }
 
@@ -710,6 +710,7 @@ int main(int argc, char** argv) {
     std::string mla_prefill_xclbin_path;
     bool run_bench = false;
     bool test_long_ctx = false;
+    bool test_prefix_cache = false;
 
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -725,6 +726,8 @@ int main(int argc, char** argv) {
             run_bench = true;
         } else if (arg == "--test-long-ctx") {
             test_long_ctx = true;
+        } else if (arg == "--test-prefix-cache") {
+            test_prefix_cache = true;
         }
     }
 
@@ -787,10 +790,20 @@ int main(int argc, char** argv) {
     const bool lm_head_npu_active = model.linear_executor()->is_lm_head_npu_active();
     const bool decode_gemv_npu_active = model.linear_executor()->is_decode_gemv_npu_active();
     const bool mla_prefill_npu_active = model.linear_executor()->is_mla_prefill_npu_active();
+    const auto& topo = model.thread_pool().topology();
     std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
               << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false")
               << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false")
               << ", mla_prefill_npu_active=" << (mla_prefill_npu_active ? "true" : "false") << ")\n";
+    std::cout << "Runtime policy: threads=" << model.thread_pool().num_threads()
+              << ", game_mode=" << (model.thread_pool().game_mode() ? "true" : "false")
+              << ", hybrid_cpu=" << (topo.is_hybrid ? "true" : "false")
+              << ", ecore_mask=0x" << std::hex << topo.ecore_mask
+              << ", affinity=0x" << model.thread_pool().affinity_mask() << std::dec
+              << ", priority=" << model.thread_pool().priority_name()
+              << ", decode_gemv_min_bytes=" << model.linear_executor()->decode_gemv_min_bytes()
+              << ", prefix_cache_mb=" << (model.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
+              << "\n";
 
     // 1. Prefill full prompt & trace last-token layers
     std::unordered_map<std::string, std::vector<float>> traced;
@@ -997,6 +1010,7 @@ int main(int argc, char** argv) {
     }
 
     // 3. Prefill N vs Prefill (N-1) + Forward 1 consistency check
+    model.clear_prefix_cache();
     model.clear_context();
     model.prefill(prompt_ids.data(), prompt_ids.size() - 1);
     const raon::bf16_t* logits_split = model.forward(prompt_ids.back());
@@ -1020,6 +1034,7 @@ int main(int argc, char** argv) {
         const uint64_t stress_start_disp = model.linear_executor()->npu_dispatch_count();
         for (int iter = 0; iter < 3; ++iter) {
             model.clear_context();
+            model.clear_prefix_cache();
             const raon::bf16_t* lg = model.prefill(prompt_ids.data(), prompt_ids.size());
             const int32_t t1 = static_cast<int32_t>(argmax_bf16(lg, V));
             if (t1 != expected_top1) {
@@ -1045,6 +1060,7 @@ int main(int argc, char** argv) {
                 ids[i] = prompt_ids[i % prompt_ids.size()];
             }
             model.clear_context();
+            model.clear_prefix_cache();
             model.reset_profile();
             const auto tb0 = std::chrono::steady_clock::now();
             model.prefill(ids.data(), ids.size());
@@ -1092,6 +1108,7 @@ int main(int argc, char** argv) {
 
         // Profile M=1 decode over 32 tokens after L=512 context
         model.clear_context();
+        model.clear_prefix_cache();
         {
             std::vector<int32_t> ctx512(512);
             for (size_t i = 0; i < 512; ++i) ctx512[i] = prompt_ids[i % prompt_ids.size()];
@@ -1147,6 +1164,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < delta64.size(); ++i) delta64[i] = prompt_ids[(i + 5) % prompt_ids.size()];
 
         model.clear_context();
+        model.clear_prefix_cache();
         model.prefill(prefix4k.data(), prefix4k.size());
         model.checkpoint();
 
@@ -1168,6 +1186,7 @@ int main(int argc, char** argv) {
         const double ms_unab = std::chrono::duration<double, std::milli>(td_unab1 - td_unab0).count();
 
         model.restore();
+        model.clear_prefix_cache();
         set_delta_env("128");
         model.reset_profile();
         const auto td_abs0 = std::chrono::steady_clock::now();
@@ -1191,6 +1210,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids(L);
             for (size_t i = 0; i < L; ++i) ids[i] = prompt_ids[i % prompt_ids.size()];
             model.clear_context();
+            model.clear_prefix_cache();
             model.reset_profile();
             const auto tb0 = std::chrono::steady_clock::now();
             const raon::bf16_t* lg_l = model.prefill(ids.data(), ids.size());
@@ -1244,6 +1264,216 @@ int main(int argc, char** argv) {
         }
         std::cout << "[PASS] update_max_length(262144) succeeded (1.69 GiB MLA latent cache ready)\n";
         model.set_profiling(false);
+    }
+
+    // 7. M5B Multi-Slot Internal Prefix Tree Cache verification (World -> Faction -> NPC + FLM chunked + LRU)
+    if (test_prefix_cache || test_long_ctx) {
+        std::cout << "Running M5B Prefix Tree Cache multi-entity & LRU tests...\n";
+        model.update_max_length(16384);
+        const size_t saved_budget = model.prefix_cache_budget_bytes();
+        const size_t saved_stride = model.prefix_cache_stride_tokens();
+
+        const size_t world_len = npu_active ? 2048 : 256;
+        const size_t faction_len = npu_active ? 1024 : 128;
+        const size_t npc_len = npu_active ? 256 : 64;
+        const size_t flp_len = 32;
+        const size_t test_stride = npu_active ? 1024 : 128;
+
+        auto make_block = [&](size_t len, size_t offset) {
+            std::vector<int32_t> v(len);
+            for (size_t i = 0; i < len; ++i) {
+                v[i] = prompt_ids[(i + offset) % prompt_ids.size()];
+            }
+            return v;
+        };
+        const auto world = make_block(world_len, 0);
+        const auto faction_a = make_block(faction_len, 3);
+        const auto faction_b = make_block(faction_len, 9);
+        const auto npc1 = make_block(npc_len, 1);
+        const auto npc2 = make_block(npc_len, 7);
+        const auto npc3 = make_block(npc_len, 13);
+        const auto followup = make_block(flp_len, 17);
+
+        auto concat = [](std::initializer_list<const std::vector<int32_t>*> parts) {
+            std::vector<int32_t> out;
+            for (const auto* p : parts) out.insert(out.end(), p->begin(), p->end());
+            return out;
+        };
+
+        const auto p_npc1 = concat({&world, &faction_a, &npc1});
+        const auto p_npc2 = concat({&world, &faction_a, &npc2});
+        const auto p_npc3 = concat({&world, &faction_b, &npc3});
+
+        // Compute cold oracle logits (cache disabled)
+        model.set_prefix_cache_budget_bytes(0);
+        auto run_cold = [&](const std::vector<int32_t>& seq, std::vector<raon::bf16_t>& out_logits) {
+            model.clear_context();
+            const raon::bf16_t* lg = model.prefill(seq.data(), seq.size());
+            out_logits.assign(lg, lg + V);
+        };
+        std::vector<raon::bf16_t> cold_npc2, cold_npc3, cold_npc1_flp;
+        run_cold(p_npc2, cold_npc2);
+        run_cold(p_npc3, cold_npc3);
+
+        model.clear_context();
+        const raon::bf16_t* lg_c1 = model.prefill(p_npc1.data(), p_npc1.size());
+        int32_t c1_tok = static_cast<int32_t>(argmax_bf16(lg_c1, V));
+        std::vector<int32_t> npc1_dec_tokens;
+        npc1_dec_tokens.reserve(8);
+        for (int s = 0; s < 8; ++s) {
+            npc1_dec_tokens.push_back(c1_tok);
+            const raon::bf16_t* d_lg = model.forward(c1_tok);
+            c1_tok = static_cast<int32_t>(argmax_bf16(d_lg, V));
+        }
+        auto p_npc1_flp = concat({&p_npc1, &npc1_dec_tokens, &followup});
+        run_cold(p_npc1_flp, cold_npc1_flp);
+
+        // Enable Prefix Tree Cache
+        model.set_prefix_cache_budget_bytes(1024ULL * 1024ULL * 1024ULL);
+        model.set_prefix_cache_stride_tokens(test_stride);
+        model.clear_context();
+        model.clear_prefix_cache();
+        model.reset_prefix_cache_stats();
+
+        // Turn 1 (Cold): World + FactionA + NPC1 + 8 decode steps
+        const auto t1_0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* w_lg1 = model.prefill(p_npc1.data(), p_npc1.size());
+        const auto t1_1 = std::chrono::steady_clock::now();
+        const double cold1_ms = std::chrono::duration<double, std::milli>(t1_1 - t1_0).count();
+        int32_t w_tok = static_cast<int32_t>(argmax_bf16(w_lg1, V));
+        for (int s = 0; s < 8; ++s) {
+            const raon::bf16_t* d_lg = model.forward(w_tok);
+            w_tok = static_cast<int32_t>(argmax_bf16(d_lg, V));
+        }
+
+        // Turn 2: switch to NPC2 in same FactionA -> expect World+FactionA reuse
+        model.clear_context();
+        const auto s_before2 = model.prefix_cache_stats();
+        const auto t2_0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* w_lg2 = model.prefill(p_npc2.data(), p_npc2.size());
+        const auto t2_1 = std::chrono::steady_clock::now();
+        const double warm2_ms = std::chrono::duration<double, std::milli>(t2_1 - t2_0).count();
+        const auto s_after2 = model.prefix_cache_stats();
+        const uint64_t reused2 = s_after2.reused_tokens - s_before2.reused_tokens;
+        const double cos2 = cosine_bf16(w_lg2, cold_npc2.data(), V);
+        const int32_t top2_warm = static_cast<int32_t>(argmax_bf16(w_lg2, V));
+        const int32_t top2_cold = static_cast<int32_t>(argmax_bf16(cold_npc2.data(), V));
+        std::cout << "  [PREFIX Turn2 World+FactionA->NPC2] reused=" << reused2 << "/" << p_npc2.size()
+                  << " tok, " << warm2_ms << " ms (vs cold " << cold1_ms << " ms, speedup="
+                  << (cold1_ms / warm2_ms) << "x), cos=" << cos2
+                  << ", top1=" << top2_warm << " (cold=" << top2_cold << ")\n";
+        if (reused2 != world_len + faction_len || top2_warm != top2_cold || cos2 < 0.999) {
+            std::cerr << "FAIL: Prefix cache Turn 2 check failed\n";
+            return 18;
+        }
+
+        // Turn 3: switch to NPC3 in FactionB -> expect World reuse
+        model.clear_context();
+        const auto s_before3 = model.prefix_cache_stats();
+        const auto t3_0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* w_lg3 = model.prefill(p_npc3.data(), p_npc3.size());
+        const auto t3_1 = std::chrono::steady_clock::now();
+        const double warm3_ms = std::chrono::duration<double, std::milli>(t3_1 - t3_0).count();
+        const auto s_after3 = model.prefix_cache_stats();
+        const uint64_t reused3 = s_after3.reused_tokens - s_before3.reused_tokens;
+        const double cos3 = cosine_bf16(w_lg3, cold_npc3.data(), V);
+        const int32_t top3_warm = static_cast<int32_t>(argmax_bf16(w_lg3, V));
+        const int32_t top3_cold = static_cast<int32_t>(argmax_bf16(cold_npc3.data(), V));
+        std::cout << "  [PREFIX Turn3 World+FactionB->NPC3] reused=" << reused3 << "/" << p_npc3.size()
+                  << " tok, " << warm3_ms << " ms, cos=" << cos3
+                  << ", top1=" << top3_warm << " (cold=" << top3_cold << ")\n";
+        if (reused3 != world_len || top3_warm != top3_cold || cos3 < 0.999) {
+            std::cerr << "FAIL: Prefix cache Turn 3 check failed\n";
+            return 19;
+        }
+
+        // Turn 4: return to NPC1 + its 8 decoded tokens + follow-up (tests clear_context auto-save!)
+        model.clear_context();
+        const auto s_before4 = model.prefix_cache_stats();
+        const auto t4_0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* w_lg4 = model.prefill(p_npc1_flp.data(), p_npc1_flp.size());
+        const auto t4_1 = std::chrono::steady_clock::now();
+        const double warm4_ms = std::chrono::duration<double, std::milli>(t4_1 - t4_0).count();
+        const auto s_after4 = model.prefix_cache_stats();
+        const uint64_t reused4 = s_after4.reused_tokens - s_before4.reused_tokens;
+        const double cos4 = cosine_bf16(w_lg4, cold_npc1_flp.data(), V);
+        const int32_t top4_warm = static_cast<int32_t>(argmax_bf16(w_lg4, V));
+        const int32_t top4_cold = static_cast<int32_t>(argmax_bf16(cold_npc1_flp.data(), V));
+        std::cout << "  [PREFIX Turn4 Return->NPC1+Decode+Followup] reused=" << reused4 << "/"
+                  << p_npc1_flp.size() << " tok, " << warm4_ms << " ms, cos=" << cos4
+                  << ", top1=" << top4_warm << " (cold=" << top4_cold << ")\n";
+        const double min_turn4_cos = npu_active ? 0.995 : 0.999;
+        if (reused4 != p_npc1.size() + 8 || top4_warm != top4_cold || cos4 < min_turn4_cos) {
+            std::cerr << "FAIL: Prefix cache Turn 4 return auto-save check failed\n";
+            return 20;
+        }
+
+        // Turn 5: FLM-style two-chunk prefill after clear_context()
+        model.clear_context();
+        const uint64_t disp_c0_before = model.linear_executor()->npu_dispatch_count();
+        const auto s_before5a = model.prefix_cache_stats();
+        const auto tc0_0 = std::chrono::steady_clock::now();
+        model.prefill(p_npc2.data(), world_len);
+        const auto tc0_1 = std::chrono::steady_clock::now();
+        const double c0_ms = std::chrono::duration<double, std::milli>(tc0_1 - tc0_0).count();
+        const uint64_t disp_c0 = model.linear_executor()->npu_dispatch_count() - disp_c0_before;
+        const uint64_t reused5a = model.prefix_cache_stats().reused_tokens - s_before5a.reused_tokens;
+
+        const auto s_before5b = model.prefix_cache_stats();
+        const raon::bf16_t* w_lg5 = model.prefill(p_npc2.data() + world_len, faction_len + npc_len);
+        const uint64_t reused5b = model.prefix_cache_stats().reused_tokens - s_before5b.reused_tokens;
+        const double cos5 = cosine_bf16(w_lg5, cold_npc2.data(), V);
+        std::cout << "  [PREFIX Turn5 FLM 2-chunk] chunk0 reused=" << reused5a << "/" << world_len
+                  << " (" << c0_ms << " ms, npu_disps=" << disp_c0 << "), chunk1 reused="
+                  << reused5b << "/" << (faction_len + npc_len) << ", cos=" << cos5 << "\n";
+        if (reused5a != world_len || disp_c0 > 1 || reused5b != faction_len + npc_len || cos5 < 0.9999) {
+            std::cerr << "FAIL: Prefix cache FLM 2-chunk simulation failed\n";
+            return 21;
+        }
+
+        // Turn 6: Tight-budget LRU eviction check (fits ancestor chain + 1 leaf, evicting older siblings)
+        const size_t lru_budget_bytes = (npu_active ? 88ULL : 64ULL) * 1024ULL * 1024ULL;
+        model.clear_context();
+        model.clear_prefix_cache();
+        model.set_prefix_cache_budget_bytes(lru_budget_bytes);
+        for (size_t k = 0; k < 4; ++k) {
+            auto tail = make_block(npc_len, 20 + k * 7);
+            auto branch = concat({&world, &tail});
+            model.clear_context();
+            model.prefill(branch.data(), branch.size());
+        }
+        const auto lru_stats = model.prefix_cache_stats();
+        std::cout << "  [PREFIX LRU " << (lru_budget_bytes / (1024 * 1024))
+                  << "MiB budget] stored_nodes=" << lru_stats.stored_nodes
+                  << ", evictions=" << lru_stats.evictions
+                  << ", used_mb=" << (lru_stats.used_bytes / (1024.0 * 1024.0)) << "\n";
+        if (lru_stats.evictions == 0 || lru_stats.used_bytes > lru_budget_bytes) {
+            std::cerr << "FAIL: Prefix cache LRU eviction did not enforce budget\n";
+            return 22;
+        }
+
+        bench_json["prefix_cache"] = {
+            {"world_len", world_len},
+            {"faction_len", faction_len},
+            {"npc_len", npc_len},
+            {"cold1_ms", cold1_ms},
+            {"warm_turn2_ms", warm2_ms},
+            {"warm_turn2_speedup", cold1_ms / warm2_ms},
+            {"warm_turn2_reused", reused2},
+            {"warm_turn2_cos", cos2},
+            {"warm_turn3_ms", warm3_ms},
+            {"warm_turn3_reused", reused3},
+            {"warm_turn3_cos", cos3},
+            {"warm_turn4_ms", warm4_ms},
+            {"warm_turn4_reused", reused4},
+            {"warm_turn4_cos", cos4},
+            {"lru_evictions", lru_stats.evictions},
+        };
+
+        model.set_prefix_cache_budget_bytes(saved_budget);
+        model.set_prefix_cache_stride_tokens(saved_stride);
+        model.clear_prefix_cache();
+        std::cout << "[PASS] M5B Prefix Tree Cache multi-entity, FLM-chunked & LRU tests passed\n";
     }
 
     nlohmann::json out_meta = {

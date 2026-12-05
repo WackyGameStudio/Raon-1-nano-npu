@@ -53,6 +53,9 @@ public:
     /// True if custom NPU MLA prefill attention kernel is active.
     virtual bool is_mla_prefill_npu_active() const noexcept { return false; }
 
+    /// Minimum `Q4_K` matrix size (bytes) offloaded at `M = 1` decode (`0` = all sizes).
+    virtual size_t decode_gemv_min_bytes() const noexcept { return 0; }
+
     /// Maximum KV window supported by a single NPU MLA prefill dispatch (aligned to 128).
     virtual size_t max_mla_kv_window() const noexcept { return 4096; }
 

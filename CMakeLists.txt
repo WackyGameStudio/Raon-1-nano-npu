@@ -38,6 +38,7 @@ endif()
 # 1. Runtime-neutral core inference library
 # ---------------------------------------------------------------------------
 set(RAON_CORE_SOURCES
+    src/core/prefix_cache.cpp
     src/core/raon_q4nx.cpp
     src/core/cpu_linear_executor.cpp
     src/core/raon_model.cpp

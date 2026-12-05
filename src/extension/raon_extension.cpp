@@ -5,6 +5,7 @@
 #include "xrt_linear_executor.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -222,6 +223,15 @@ public:
             std::cout << "[raon1-nano-npu] XRT NPU offload inactive (CPU AVX-512 fallback)"
                       << std::endl;
         }
+        const auto& pool = model_.thread_pool();
+        std::cout << "[raon1-nano-npu] runtime: threads=" << pool.num_threads()
+                  << ", game_mode=" << (pool.game_mode() ? "on" : "off")
+                  << ", affinity=0x" << std::hex << pool.affinity_mask() << std::dec
+                  << ", priority=" << pool.priority_name()
+                  << ", decode_npu_min_mb=" << (model_.linear_executor()->decode_gemv_min_bytes() / (1024.0 * 1024.0))
+                  << ", prefix_cache_mb=" << (model_.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
+                  << ", prefix_stride=" << model_.prefix_cache_stride_tokens()
+                  << std::endl;
     }
 
     raon::RaonModel& model() noexcept { return model_; }
@@ -250,7 +260,20 @@ int cb_prefill(void* obj, const int32_t* tokens, size_t count,
     }
     return guard(err, [&] {
         auto& m = static_cast<RaonBackend*>(obj)->model();
+        const auto before = m.prefix_cache_stats();
+        const auto t0 = std::chrono::steady_clock::now();
         const raon::bf16_t* logits = m.prefill(tokens, count);
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto after = m.prefix_cache_stats();
+        if (after.reused_tokens > before.reused_tokens) {
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const uint64_t reused = after.reused_tokens - before.reused_tokens;
+            const uint64_t zero_copy = after.zero_copy_mla_tokens - before.zero_copy_mla_tokens;
+            std::cout << "[raon1-nano-npu] prefix_cache HIT: reused=" << reused << "/" << count
+                      << " tok (zero_copy_mla=" << zero_copy << ", elapsed=" << ms
+                      << " ms, used_mb=" << (after.used_bytes / (1024.0 * 1024.0)) << ")"
+                      << std::endl;
+        }
         *out = {logits, m.config().vocab_size};
     });
 }

@@ -2,6 +2,7 @@
 
 #include "bf16_math.hpp"
 #include "linear_executor.hpp"
+#include "prefix_cache.hpp"
 #include "raon_q4nx.hpp"
 #include "thread_pool.hpp"
 
@@ -66,12 +67,22 @@ public:
     int32_t get_current_context_length() const noexcept { return current_ctx_len_; }
 
     /// Toggle WY chunk-parallel vector-decay RDA kernel during prefill (default true).
-    void set_use_wy_rda(bool enable) noexcept { use_wy_rda_ = enable; }
+    void set_use_wy_rda(bool enable);
     bool use_wy_rda() const noexcept { return use_wy_rda_; }
 
     /// Toggle NPU-expanded unabsorbed MLA attention during prefill when kv_len >= 64 (default true).
-    void set_use_unabsorbed_mla(bool enable) noexcept { use_unabsorbed_mla_ = enable; }
+    void set_use_unabsorbed_mla(bool enable);
     bool use_unabsorbed_mla() const noexcept { return use_unabsorbed_mla_; }
+
+    /// Automatic internal Prefix Tree Cache controls (Option A: survives clear_context()).
+    void clear_prefix_cache();
+    void set_prefix_cache_budget_bytes(size_t bytes);
+    void set_prefix_cache_stride_tokens(size_t stride) noexcept;
+    void set_prefix_cache_min_tokens(size_t min_tokens) noexcept;
+    void reset_prefix_cache_stats() noexcept;
+    PrefixCacheStats prefix_cache_stats() const noexcept;
+    size_t prefix_cache_budget_bytes() const noexcept { return prefix_cache_.budget_bytes(); }
+    size_t prefix_cache_stride_tokens() const noexcept { return prefix_cache_.stride_tokens(); }
 
     struct RaonProfileStats {
         size_t last_tokens = 0;
@@ -170,7 +181,37 @@ private:
         int32_t ctx_len = 0;
         std::vector<float> conv_states;
         std::vector<float> rda_states;
+        std::vector<int32_t> active_tokens;
     };
+
+    struct PrefillScratch {
+        size_t cap_t = 0;
+        std::vector<bf16_t> embed_batch;
+        std::vector<bf16_t> ple_proj_batch;
+        std::vector<float> ple_per_layer_batch;
+        std::vector<bf16_t> stream_batch;
+        std::vector<bf16_t> stream_next_batch;
+        std::vector<bf16_t> branch_in_batch;
+        std::vector<bf16_t> branch_out_batch;
+        std::vector<bf16_t> rda_in_batch;
+        std::vector<bf16_t> rda_out_batch;
+        std::vector<bf16_t> mla_in_batch;
+        std::vector<bf16_t> mla_q_lat_batch;
+        std::vector<bf16_t> mla_q_batch;
+        std::vector<bf16_t> mla_ctx_batch;
+        std::vector<bf16_t> mlp_gate_up_batch;
+        std::vector<bf16_t> mlp_act_batch;
+        std::vector<float> mhc_flat_batch;
+        std::vector<float> mhc_phi_batch;
+        std::vector<float> h_pre_batch;
+        std::vector<float> h_post_batch;
+        std::vector<float> h_res_batch;
+        std::vector<float> ple_mean_batch;
+        std::vector<float> ple_gated_batch;
+        std::vector<float> ple_delta_raw_batch;
+    };
+
+    void ensure_prefill_scratch(size_t max_t);
 
     void run_mhc_route(
         const bf16_t* stream_bf16,
@@ -333,6 +374,11 @@ private:
     // 6 MLA layers: latent_kv [6][max_ctx_len * 576] BF16 (6.75 KiB / token)
     std::vector<std::vector<bf16_t>> mla_latent_cache_;
     StateSnapshot snapshot_;
+    PrefixTreeCache prefix_cache_;
+    std::vector<int32_t> active_tokens_;
+    std::vector<int32_t> mla_resident_tokens_;
+    bool last_step_has_logits_ = false;
+    PrefillScratch prefill_scratch_;
 
     // Reusable per-token scratch buffers
     std::vector<bf16_t> logits_buf_;

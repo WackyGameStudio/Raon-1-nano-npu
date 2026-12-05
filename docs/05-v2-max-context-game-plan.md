@@ -101,3 +101,50 @@ While persistent state memory at `262,144` tokens is small (`1.69 GiB` MLA laten
 | `short_ko` | `22 -> 28 tok` | **158.00 tok/s** (`0.139 s`) | **33.31 tok/s** | Coherent Korean reply |
 | `long_prefill_600` | `790 -> 95 tok` | **737.07–752.54 tok/s** (`1.05–1.07 s`) | **30.31–31.09 tok/s** | Accurate Korean reasoning & summary |
 | **`long_prefill_5k`** (`>8K` Split-KV) | `8,353 -> 96 tok` | **597.92–598.72 tok/s** (`13.95–13.97 s`) | **18.37–19.14 tok/s** | Accurate fact extraction (`12.89%` of 64K KV) |
+
+---
+
+## 5. Milestone 5B Measured Results
+
+### 5.1 Dynamic Prefill Chunking (`T = 1024`) & Persistent `PrefillScratch` (Default Mode, `raon_core_test.exe`)
+
+| Workload | M5A (`T = 512`) | M5B (`T = 1024`) | Speedup vs M5A | Key Notes |
+|---|---:|---:|---:|---|
+| Prefill `L = 512` | `818.39 tok/s` (`625.6 ms`) | **850.21 tok/s** (`602.2 ms`) | **+3.9%** | `disps=116`, `cpu_fb=0` |
+| Prefill `L = 2048` | `776.14 tok/s` (`2,638.7 ms`) | **825.78 tok/s** (`2,480.1 ms`) | **+6.4%** | `disps=461`, `mla_attn=290.0 ms` |
+| Prefill `L = 4096` | `721.75 tok/s` (`5,675.1 ms`) | **792.45 tok/s** (`5,168.8 ms`) | **+9.8%** | `disps=969`, `mla_attn=869.4 ms` |
+| **Long Split-KV `L = 8192`** | `618.64 tok/s` (`13,241.9 ms`) | **699.33–702.80 tok/s** (`11,656–11,714 ms`) | **+13.1–13.6%** | `disps=2153`, `mla_attn=3,101.5 ms`, `top1=48920` |
+| **Long Split-KV `L = 16384`** | `497.99 tok/s` (`32,900.1 ms`) | **574.96–575.37 tok/s** (`28,475.6 ms`) | **+15.5%** | `disps=5169`, `mla_attn=11,335.9 ms`, `top1=80774` |
+
+### 5.2 Game-Coexistence Profile (`RAON_GAME_MODE=1`, Ryzen AI 7 350)
+
+Auto-detected hybrid topology via Windows `GetLogicalProcessorInformationEx(RelationProcessorCore)`: Zen 5c E-cores `0xcccc` (4 physical E-cores, pinned workers + RAII caller guard), `BELOW_NORMAL` priority, `decode_gemv_min_bytes = 0` (100% NPU decode GEMV offload).
+
+| Metric | Default Mode (All Cores, `Normal`) | Game Mode (`RAON_GAME_MODE=1`, E-Core `0xcccc`, `BelowNormal`) | Notes |
+|---|---:|---:|---|
+| Active CPU affinity / decode min bytes | `0x0` (OS auto) / `3.0 MiB` | **`0xcccc` (Zen 5c only) / `0.0 MiB`** | Zero P-core thread scheduling during LLM ops |
+| Decode `32 tok @ctx=512` | **31.06 tok/s** (`31.87 tok/s` `@ctx=28`) | **27.79 tok/s** (`29.09 tok/s` `@ctx=28`) | Retains **~89.5–91.3%** decode throughput |
+| Prefill `L = 2048` / `L = 4096` | `825.78` / `792.45 tok/s` | **648.20** / **628.22 tok/s** | Predictable background prefill on E-cores |
+
+### 5.3 Internal Multi-Slot Prefix Tree Cache (`raon_core`, Option A — Zero `flm.exe` Changes)
+
+Tree nodes store O(1) `19.27 MiB` RDA+ShortConv snapshot + delta-only MLA KV (`6.75 KiB/delta tok`) + optional `12 KiB` `last_stream` / `508 KiB` `last_logits`, surviving `clear_context()`, auto-saving outgoing turns before context clears, and zero-copy skipping ancestor MLA tokens already resident in `mla_latent_cache_`.
+
+| Scenario (Hierarchical RPG Tree) | Reused Tokens | Warm Latency (vs Cold) | Cosine vs Cold | Top-1 Parity |
+|---|---:|---:|---:|---|
+| **CPU** Turn 2 (`World+FactionA -> NPC2`) | `384 / 448` | `1,878.5 ms` (vs `11,722.5 ms`, **6.24x**) | **1.000000** | `2323 == 2323` |
+| **NPU Default** Turn 2 (`World+FactionA -> NPC2`) | `3,072 / 3,328` | `488.5 ms` (vs `4,223.7 ms`, **8.65x**) | **1.000000** | `22739 == 22739` |
+| **NPU Default** Turn 3 (`World+FactionB -> NPC3`) | `2,048 / 3,328` | `1,847.9 ms` (**2.29x**) | **1.000000** | `39529 == 39529` |
+| **NPU Default** Turn 4 (Return to `NPC1 + 8 dec + Followup`) | `3,336 / 3,368` | `483.1 ms` | **0.998447** | `259202 == 259202` |
+| **NPU Default** Turn 5 (`FLM 2-chunk 2048 + 1280`) | `2,048 + 1,280` | **8.66 ms** (`chunk0`, `disps=1`) | **1.000000** | Exact |
+| **NPU Game Mode** Turn 2 (`World+FactionA -> NPC2`) | `3,072 / 3,328` | `602.7 ms` (vs `5,346.0 ms`, **8.87x**) | **0.999958** | `22739 == 22739` |
+| Tight Budget LRU Eviction (`88 MiB` NPU / `64 MiB` CPU) | — | Bounded `<= 73.52 MiB` (`3` evictions) | — | PASS |
+
+### 5.4 Live `flm.exe serve --ctx-len 65536` (`RAON_GAME_MODE=1`) Multi-Entity OpenAI HTTP E2E
+
+| Request (OpenAI `/v1/chat/completions`, `temp=0`, `max_tokens=32`) | Prompt Tokens | Cache Hit inside `raon_core` | Prefill TTFT & Speed | Decode Speed | Total Wall Time |
+|---|---:|---|---:|---:|---:|
+| **Req 1 (Cold):** `World + Faction A + NPC 1` | `4,926` | Cold miss (`0`) | `8.582 s` (`574.0 tok/s`) | `19.59 tok/s` | `9,545 ms` |
+| **Req 2 (Hit World+FactionA):** `World + Faction A + NPC 2` | `4,923` | **`4,096 / 4,096`** (`zero_copy_mla=4096`, **`1.00 ms`**) | **1.880 s** (`2,618.5 tok/s`, **4.56x**) | `17.66 tok/s` | `3,564 ms` |
+| **Req 3 (Hit World):** `World + Faction B + NPC 3` | `4,775` | **`3,072 / 4,096`** (`zero_copy_mla=3072`) | **3.649 s** (`1,308.5 tok/s`, **2.35x**) | `18.32 tok/s` | `4,722 ms` |
+| **Req 4 (Return NPC 1):** `World + Faction A + NPC 1 + Reply + Followup` | `4,964` | **`4,096 / 4,096`** (`zero_copy_mla=3725`, **`1.32 ms`**) | **1.960 s** (`2,533.0 tok/s`, **4.38x**) | `20.27 tok/s` | `2,582 ms` |

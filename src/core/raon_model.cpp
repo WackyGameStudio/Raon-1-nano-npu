@@ -226,9 +226,94 @@ void RaonModel::load(const std::string& model_dir, uint32_t max_context_length) 
     ple_delta_raw_buf_.resize(H);
     ple_delta_bf16_buf_.resize(H);
 
+    prefill_scratch_.cap_t = 0;
+    prefix_cache_.clear();
+    prefix_cache_.reset_stats();
+    active_tokens_.clear();
+    mla_resident_tokens_.clear();
     clear_context();
     loaded_ = true;
     prepare_weights_for_executor();
+}
+
+void RaonModel::set_use_wy_rda(bool enable) {
+    if (use_wy_rda_ != enable) {
+        use_wy_rda_ = enable;
+        clear_prefix_cache();
+    }
+}
+
+void RaonModel::set_use_unabsorbed_mla(bool enable) {
+    if (use_unabsorbed_mla_ != enable) {
+        use_unabsorbed_mla_ = enable;
+        clear_prefix_cache();
+    }
+}
+
+void RaonModel::clear_prefix_cache() {
+    prefix_cache_.clear();
+}
+
+void RaonModel::set_prefix_cache_budget_bytes(size_t bytes) {
+    prefix_cache_.set_budget_bytes(bytes);
+}
+
+void RaonModel::set_prefix_cache_stride_tokens(size_t stride) noexcept {
+    prefix_cache_.set_stride_tokens(stride);
+}
+
+void RaonModel::set_prefix_cache_min_tokens(size_t min_tokens) noexcept {
+    prefix_cache_.set_min_tokens(min_tokens);
+}
+
+void RaonModel::reset_prefix_cache_stats() noexcept {
+    prefix_cache_.reset_stats();
+}
+
+PrefixCacheStats RaonModel::prefix_cache_stats() const noexcept {
+    return prefix_cache_.stats();
+}
+
+void RaonModel::ensure_prefill_scratch(size_t max_t) {
+    if (max_t <= prefill_scratch_.cap_t) {
+        return;
+    }
+    const size_t H = cfg_.hidden_size;
+    const size_t L_tot = cfg_.num_hidden_layers;
+    const size_t ple = cfg_.per_layer_embedding_dim;
+    const size_t I = cfg_.intermediate_size;
+    const size_t S = cfg_.raon_mhc_streams;
+    const size_t rda_proj = cfg_.rda_num_heads * cfg_.rda_head_dim;
+    const size_t rda_in_dim = 4 * rda_proj + cfg_.rda_decay_rank;
+    const size_t q_lora = cfg_.q_lora_rank;
+    const size_t mla_in_dim = mla_in_proj_buf_.size();
+    const size_t mla_q_dim = cfg_.num_attention_heads * (cfg_.qk_nope_head_dim + cfg_.qk_rope_head_dim);
+    const size_t mla_ctx_dim = cfg_.num_attention_heads * cfg_.v_head_dim;
+
+    prefill_scratch_.embed_batch.resize(max_t * H);
+    prefill_scratch_.ple_proj_batch.resize(max_t * L_tot * ple);
+    prefill_scratch_.ple_per_layer_batch.resize(max_t * L_tot * ple);
+    prefill_scratch_.stream_batch.resize(max_t * S * H);
+    prefill_scratch_.stream_next_batch.resize(max_t * S * H);
+    prefill_scratch_.branch_in_batch.resize(max_t * H);
+    prefill_scratch_.branch_out_batch.resize(max_t * H);
+    prefill_scratch_.rda_in_batch.resize(max_t * rda_in_dim);
+    prefill_scratch_.rda_out_batch.resize(max_t * rda_proj);
+    prefill_scratch_.mla_in_batch.resize(max_t * mla_in_dim);
+    prefill_scratch_.mla_q_lat_batch.resize(max_t * q_lora);
+    prefill_scratch_.mla_q_batch.resize(max_t * mla_q_dim);
+    prefill_scratch_.mla_ctx_batch.resize(max_t * mla_ctx_dim);
+    prefill_scratch_.mlp_gate_up_batch.resize(max_t * 2 * I);
+    prefill_scratch_.mlp_act_batch.resize(max_t * I);
+    prefill_scratch_.mhc_flat_batch.resize(max_t * S * H);
+    prefill_scratch_.mhc_phi_batch.resize(max_t * 17);
+    prefill_scratch_.h_pre_batch.resize(max_t * 4);
+    prefill_scratch_.h_post_batch.resize(max_t * 4);
+    prefill_scratch_.h_res_batch.resize(max_t * 16);
+    prefill_scratch_.ple_mean_batch.resize(max_t * H);
+    prefill_scratch_.ple_gated_batch.resize(max_t * ple);
+    prefill_scratch_.ple_delta_raw_batch.resize(max_t * H);
+    prefill_scratch_.cap_t = max_t;
 }
 
 void RaonModel::reset_profile() noexcept {
@@ -251,6 +336,8 @@ void RaonModel::set_linear_executor(std::unique_ptr<ILinearExecutor> executor) {
         throw std::invalid_argument("set_linear_executor requires non-null executor");
     }
     linear_ = std::move(executor);
+    clear_prefix_cache();
+    mla_resident_tokens_.clear();
     if (loaded_) {
         prepare_weights_for_executor();
     }
@@ -289,10 +376,30 @@ void RaonModel::prepare_weights_for_executor() {
 }
 
 void RaonModel::clear_context() {
+    if (loaded_ && prefix_cache_.enabled() && current_ctx_len_ > 0 &&
+        active_tokens_.size() == static_cast<size_t>(current_ctx_len_) &&
+        active_tokens_.size() >= prefix_cache_.min_tokens()) {
+        const size_t stream_elems = cfg_.raon_mhc_streams * cfg_.hidden_size;
+        prefix_cache_.insert(
+            active_tokens_.data(),
+            active_tokens_.size(),
+            conv_states_,
+            rda_states_,
+            mla_latent_cache_,
+            cfg_.kv_lora_rank + cfg_.qk_rope_head_dim,
+            (stream_buf_.size() == stream_elems) ? stream_buf_.data() : nullptr,
+            stream_elems,
+            last_step_has_logits_ ? logits_buf_.data() : nullptr,
+            cfg_.vocab_size);
+    }
     current_ctx_len_ = 0;
+    active_tokens_.clear();
+    last_step_has_logits_ = false;
     std::fill(conv_states_.begin(), conv_states_.end(), 0.0f);
     std::fill(rda_states_.begin(), rda_states_.end(), 0.0f);
     snapshot_.valid = false;
+    // Note: mla_latent_cache_ and mla_resident_tokens_ are intentionally retained
+    // so prefix restoration skips copying unchanged ancestor MLA KV blocks.
 }
 
 void RaonModel::set_context_length(int32_t context_length) {
@@ -328,6 +435,7 @@ int32_t RaonModel::checkpoint() {
     snapshot_.ctx_len = current_ctx_len_;
     snapshot_.conv_states = conv_states_;
     snapshot_.rda_states = rda_states_;
+    snapshot_.active_tokens = active_tokens_;
     return current_ctx_len_;
 }
 
@@ -338,6 +446,9 @@ int32_t RaonModel::restore() {
     current_ctx_len_ = snapshot_.ctx_len;
     std::copy(snapshot_.conv_states.begin(), snapshot_.conv_states.end(), conv_states_.begin());
     std::copy(snapshot_.rda_states.begin(), snapshot_.rda_states.end(), rda_states_.begin());
+    active_tokens_ = snapshot_.active_tokens;
+    mla_resident_tokens_ = active_tokens_;
+    last_step_has_logits_ = false;
     return current_ctx_len_;
 }
 
@@ -2811,6 +2922,9 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
     }
 
     ++current_ctx_len_;
+    active_tokens_.push_back(token_id);
+    mla_resident_tokens_ = active_tokens_;
+    last_step_has_logits_ = emit_logits;
 
     if (!emit_logits) {
         if (prof) {
@@ -2839,9 +2953,8 @@ const bf16_t* RaonModel::prefill(
     if (static_cast<uint64_t>(current_ctx_len_) + count > max_ctx_len_) {
         throw std::runtime_error("Context length exceeded max_context_length");
     }
-    if (count == 1) {
-        return step_token(tokens[0], true, trace);
-    }
+
+    auto caller_guard = pool_.scoped_caller_policy();
 
     using clock = std::chrono::steady_clock;
     auto ms_since = [](clock::time_point t0, clock::time_point t1) noexcept {
@@ -2850,51 +2963,148 @@ const bf16_t* RaonModel::prefill(
     const bool prof = profiling_;
     const auto t_total0 = prof ? clock::now() : clock::time_point{};
 
-    constexpr size_t kChunkTokens = 512;
     const size_t H = cfg_.hidden_size;
     const size_t L_tot = cfg_.num_hidden_layers;
     const size_t ple = cfg_.per_layer_embedding_dim;
     const size_t I = cfg_.intermediate_size;
     const size_t S = cfg_.raon_mhc_streams;  // 4
     const size_t rda_proj = cfg_.rda_num_heads * cfg_.rda_head_dim;  // 2048
-    const size_t rda_in_dim = 4 * rda_proj + cfg_.rda_decay_rank;   // 8320
     const size_t q_lora = cfg_.q_lora_rank;
     const size_t kv_lora = cfg_.kv_lora_rank;
     const size_t qk_pe = cfg_.qk_rope_head_dim;
-    const size_t mla_in_dim = mla_in_proj_buf_.size();                                                 // 5248 (includes 64-row Q4NX alignment pad)
-    const size_t mla_q_dim = cfg_.num_attention_heads * (cfg_.qk_nope_head_dim + qk_pe);               // 6144
-    const size_t mla_ctx_dim = cfg_.num_attention_heads * cfg_.v_head_dim;                              // 4096
+    const size_t mla_in_dim = mla_in_proj_buf_.size();
     const size_t mla_g_off = q_lora + kv_lora + qk_pe;
 
-    const size_t first_chunk = std::min(kChunkTokens, count);
-    std::vector<bf16_t> embed_batch(first_chunk * H);
-    std::vector<bf16_t> ple_proj_batch(first_chunk * L_tot * ple);
-    std::vector<float> ple_per_layer_batch(first_chunk * L_tot * ple);
-    std::vector<bf16_t> stream_batch(first_chunk * S * H);
-    std::vector<bf16_t> stream_next_batch(first_chunk * S * H);
-    std::vector<bf16_t> branch_in_batch(first_chunk * H);
-    std::vector<bf16_t> branch_out_batch(first_chunk * H);
-    std::vector<bf16_t> rda_in_batch(first_chunk * rda_in_dim);
-    std::vector<bf16_t> rda_out_batch(first_chunk * rda_proj);
-    std::vector<bf16_t> mla_in_batch(first_chunk * mla_in_dim);
-    std::vector<bf16_t> mla_q_lat_batch(first_chunk * q_lora);
-    std::vector<bf16_t> mla_q_batch(first_chunk * mla_q_dim);
-    std::vector<bf16_t> mla_ctx_batch(first_chunk * mla_ctx_dim);
-    std::vector<bf16_t> mlp_gate_up_batch(first_chunk * 2 * I);
-    std::vector<bf16_t> mlp_act_batch(first_chunk * I);
-    std::vector<float> mhc_flat_batch(first_chunk * S * H);
-    std::vector<float> mhc_phi_batch(first_chunk * 17);
-    std::vector<float> h_pre_batch(first_chunk * 4);
-    std::vector<float> h_post_batch(first_chunk * 4);
-    std::vector<float> h_res_batch(first_chunk * 16);
-    std::vector<float> ple_mean_batch(first_chunk * H);
-    std::vector<float> ple_gated_batch(first_chunk * ple);
-    std::vector<float> ple_delta_raw_batch(first_chunk * H);
+    const size_t base_ctx = static_cast<size_t>(current_ctx_len_);
+    const bool use_cache = prefix_cache_.enabled() && !trace && (active_tokens_.size() == base_ctx);
+    if (use_cache) {
+        std::vector<int32_t> full_seq;
+        full_seq.reserve(base_ctx + count);
+        full_seq.insert(full_seq.end(), active_tokens_.begin(), active_tokens_.end());
+        full_seq.insert(full_seq.end(), tokens, tokens + count);
+
+        const PrefixMatch match = prefix_cache_.find_longest_match(
+            full_seq.data(), full_seq.size(), base_ctx + 1, /*require_logits_or_stream_on_exact=*/true);
+        if (match.node_id != 0 && match.matched_len > base_ctx) {
+            const size_t limit = std::min({mla_resident_tokens_.size(), full_seq.size(), match.matched_len});
+            size_t resident_shared = 0;
+            while (resident_shared < limit && mla_resident_tokens_[resident_shared] == full_seq[resident_shared]) {
+                ++resident_shared;
+            }
+            const size_t restored = prefix_cache_.restore_into(
+                match.node_id,
+                conv_states_,
+                rda_states_,
+                mla_latent_cache_,
+                kv_lora + qk_pe,
+                resident_shared,
+                stream_buf_.data(),
+                S * H,
+                logits_buf_.data(),
+                cfg_.vocab_size);
+            if (restored == match.matched_len) {
+                const size_t reused = match.matched_len - base_ctx;
+                const bool exact_hit = (match.matched_len == full_seq.size());
+                prefix_cache_.record_hit(reused, exact_hit);
+                current_ctx_len_ = static_cast<int32_t>(match.matched_len);
+                active_tokens_.assign(full_seq.begin(), full_seq.begin() + match.matched_len);
+                mla_resident_tokens_ = active_tokens_;
+                tokens += reused;
+                count -= reused;
+
+                if (count == 0) {
+                    if (!match.has_logits) {
+                        const auto t_lm0 = prof ? clock::now() : clock::time_point{};
+                        compute_final_logits(stream_buf_.data(), nullptr);
+                        if (prof) profile_.lm_head_ms += ms_since(t_lm0, clock::now());
+                        prefix_cache_.insert(
+                            active_tokens_.data(),
+                            active_tokens_.size(),
+                            conv_states_,
+                            rda_states_,
+                            mla_latent_cache_,
+                            kv_lora + qk_pe,
+                            stream_buf_.data(),
+                            S * H,
+                            logits_buf_.data(),
+                            cfg_.vocab_size);
+                    }
+                    last_step_has_logits_ = true;
+                    if (prof) {
+                        profile_.total_ms += ms_since(t_total0, clock::now());
+                    }
+                    return logits_buf_.data();
+                }
+            } else {
+                prefix_cache_.record_miss();
+            }
+        } else {
+            prefix_cache_.record_miss();
+        }
+    }
+
+    if (count == 1) {
+        const bf16_t* out = step_token(tokens[0], true, trace);
+        if (use_cache && active_tokens_.size() >= prefix_cache_.min_tokens()) {
+            prefix_cache_.insert(
+                active_tokens_.data(),
+                active_tokens_.size(),
+                conv_states_,
+                rda_states_,
+                mla_latent_cache_,
+                kv_lora + qk_pe,
+                stream_buf_.data(),
+                S * H,
+                out,
+                cfg_.vocab_size);
+        }
+        return out;
+    }
+
+    size_t chunk_tokens = (count > 1024) ? 1024 : 512;
+    if (use_cache && prefix_cache_.stride_tokens() >= 128 &&
+        prefix_cache_.stride_tokens() < chunk_tokens) {
+        chunk_tokens = ((prefix_cache_.stride_tokens() + 127u) / 128u) * 128u;
+    }
+    if (const char* env_chunk = std::getenv("RAON_PREFILL_CHUNK")) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(env_chunk, &end, 10);
+        if (end != env_chunk && parsed >= 128) {
+            const size_t rounded = ((static_cast<size_t>(parsed) + 127u) / 128u) * 128u;
+            chunk_tokens = std::clamp<size_t>(rounded, 128u, 4096u);
+        }
+    }
+
+    const size_t first_chunk = std::min(chunk_tokens, count);
+    ensure_prefill_scratch(first_chunk);
+    auto& embed_batch = prefill_scratch_.embed_batch;
+    auto& ple_proj_batch = prefill_scratch_.ple_proj_batch;
+    auto& ple_per_layer_batch = prefill_scratch_.ple_per_layer_batch;
+    auto& stream_batch = prefill_scratch_.stream_batch;
+    auto& stream_next_batch = prefill_scratch_.stream_next_batch;
+    auto& branch_in_batch = prefill_scratch_.branch_in_batch;
+    auto& branch_out_batch = prefill_scratch_.branch_out_batch;
+    auto& rda_in_batch = prefill_scratch_.rda_in_batch;
+    auto& rda_out_batch = prefill_scratch_.rda_out_batch;
+    auto& mla_in_batch = prefill_scratch_.mla_in_batch;
+    auto& mla_q_lat_batch = prefill_scratch_.mla_q_lat_batch;
+    auto& mla_q_batch = prefill_scratch_.mla_q_batch;
+    auto& mla_ctx_batch = prefill_scratch_.mla_ctx_batch;
+    auto& mlp_gate_up_batch = prefill_scratch_.mlp_gate_up_batch;
+    auto& mlp_act_batch = prefill_scratch_.mlp_act_batch;
+    auto& mhc_flat_batch = prefill_scratch_.mhc_flat_batch;
+    auto& mhc_phi_batch = prefill_scratch_.mhc_phi_batch;
+    auto& h_pre_batch = prefill_scratch_.h_pre_batch;
+    auto& h_post_batch = prefill_scratch_.h_post_batch;
+    auto& h_res_batch = prefill_scratch_.h_res_batch;
+    auto& ple_mean_batch = prefill_scratch_.ple_mean_batch;
+    auto& ple_gated_batch = prefill_scratch_.ple_gated_batch;
+    auto& ple_delta_raw_batch = prefill_scratch_.ple_delta_raw_batch;
 
     const bf16_t* final_logits = nullptr;
 
-    for (size_t pos = 0; pos < count; pos += kChunkTokens) {
-        const size_t T = std::min(kChunkTokens, count - pos);
+    for (size_t pos = 0; pos < count; pos += chunk_tokens) {
+        const size_t T = std::min(chunk_tokens, count - pos);
         const bool is_last_chunk = (pos + T == count);
         const size_t ctx_start = static_cast<size_t>(current_ctx_len_);
         const size_t t_grain = std::max<size_t>(1, T / (pool_.num_threads() * 2));
@@ -3062,11 +3272,45 @@ const bf16_t* RaonModel::prefill(
         }
 
         current_ctx_len_ += static_cast<int32_t>(T);
+        active_tokens_.insert(active_tokens_.end(), tokens + pos, tokens + pos + T);
+        mla_resident_tokens_ = active_tokens_;
+
+        const bf16_t* last_st_ptr = stream_batch.data() + (T - 1) * (S * H);
+        if (!is_last_chunk && use_cache && prefix_cache_.stride_tokens() > 0 &&
+            active_tokens_.size() >= prefix_cache_.min_tokens() &&
+            (active_tokens_.size() % prefix_cache_.stride_tokens()) == 0) {
+            prefix_cache_.insert(
+                active_tokens_.data(),
+                active_tokens_.size(),
+                conv_states_,
+                rda_states_,
+                mla_latent_cache_,
+                kv_lora + qk_pe,
+                last_st_ptr,
+                S * H,
+                nullptr,
+                0);
+        }
 
         if (is_last_chunk) {
+            std::memcpy(stream_buf_.data(), last_st_ptr, S * H * sizeof(bf16_t));
             const auto t_lm0 = prof ? clock::now() : clock::time_point{};
-            final_logits = compute_final_logits(stream_batch.data() + (T - 1) * (S * H), trace);
+            final_logits = compute_final_logits(stream_buf_.data(), trace);
             if (prof) profile_.lm_head_ms += ms_since(t_lm0, clock::now());
+            last_step_has_logits_ = true;
+            if (use_cache && active_tokens_.size() >= prefix_cache_.min_tokens()) {
+                prefix_cache_.insert(
+                    active_tokens_.data(),
+                    active_tokens_.size(),
+                    conv_states_,
+                    rda_states_,
+                    mla_latent_cache_,
+                    kv_lora + qk_pe,
+                    stream_buf_.data(),
+                    S * H,
+                    final_logits,
+                    cfg_.vocab_size);
+            }
         }
     }
     if (prof) {
@@ -3077,6 +3321,7 @@ const bf16_t* RaonModel::prefill(
 }
 
 const bf16_t* RaonModel::forward(int32_t token, const LayerTraceCallback& trace) {
+    auto caller_guard = pool_.scoped_caller_policy();
     return step_token(token, true, trace);
 }
 

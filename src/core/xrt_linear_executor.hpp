@@ -68,6 +68,7 @@ public:
     bool is_lm_head_npu_active() const noexcept override;
     bool is_decode_gemv_npu_active() const noexcept override;
     bool is_mla_prefill_npu_active() const noexcept override;
+    size_t decode_gemv_min_bytes() const noexcept override;
     size_t max_mla_kv_window() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
     bool supports_fused_decode_mlp() const noexcept override;

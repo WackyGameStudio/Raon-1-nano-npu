@@ -866,6 +866,10 @@ struct XrtNpuLinearExecutor::Impl {
                 npu_min_tokens = static_cast<size_t>(parsed);
             }
         }
+        if (pool.game_mode() || parse_env_truthy(std::getenv("RAON_GAME_MODE"))) {
+            // Game-coexistence mode: offload all Q4_K M=1 decode GEMVs to NPU to avoid CPU wakeups.
+            decode_gemv_min_bytes = 0;
+        }
         if (const char* env_dmb = std::getenv("RAON_DECODE_NPU_MIN_MB")) {
             char* end = nullptr;
             const double parsed_mb = std::strtod(env_dmb, &end);
@@ -1749,6 +1753,10 @@ bool XrtNpuLinearExecutor::is_decode_gemv_npu_active() const noexcept {
 
 bool XrtNpuLinearExecutor::is_mla_prefill_npu_active() const noexcept {
     return impl_->enabled && impl_->mla_prefill_enabled;
+}
+
+size_t XrtNpuLinearExecutor::decode_gemv_min_bytes() const noexcept {
+    return impl_->decode_gemv_min_bytes;
 }
 
 size_t XrtNpuLinearExecutor::max_mla_kv_window() const noexcept {
