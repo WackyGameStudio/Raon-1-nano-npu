@@ -1,0 +1,19 @@
+[project]
+name = "raon-1-nano-npu"
+version = "0.1.0"
+description = "Porting KRAFTON/Raon-1-nano to AMD Ryzen AI XDNA 2 NPUs via FastFlowLM"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "transformers>=5.0.0",
+    "tokenizers>=0.21.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.28.0",
+    "numpy>=2.0.0",
+    "jinja2>=3.1.4",
+    "accelerate>=1.2.0",
+]
+
+[tool.uv]
+package = false
