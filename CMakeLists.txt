@@ -20,18 +20,57 @@ if(NOT EXISTS "${FLM_REF_DIR}/src/include/nlohmann/json.hpp")
     message(FATAL_ERROR "FLM_REF_DIR must point to an initialized ROCm/FastFlowLM checkout")
 endif()
 
+option(RAON_ENABLE_XRT "Enable AMD XDNA 2 XRT NPU linear executor" ON)
+set(RAON_XRT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/refs/xrt_win_deps/XRT/src/runtime_src/core/include"
+    CACHE PATH "Path to XRT core runtime headers")
+set(RAON_XRT_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/refs/xrt_win_deps/xrtNPUfromDLL"
+    CACHE PATH "Path to xrt_coreutil import library directory")
+
+set(RAON_HAVE_XRT FALSE)
+if(RAON_ENABLE_XRT
+   AND EXISTS "${RAON_XRT_INCLUDE_DIR}/xrt/xrt_bo.h"
+   AND EXISTS "${RAON_XRT_LIB_DIR}/xrt_coreutil.lib"
+   AND EXISTS "${FLM_REF_DIR}/src/lib/xrt/aiebu_static.lib")
+    set(RAON_HAVE_XRT TRUE)
+endif()
+
 # ---------------------------------------------------------------------------
 # 1. Runtime-neutral core inference library
 # ---------------------------------------------------------------------------
-add_library(raon_core STATIC
+set(RAON_CORE_SOURCES
     src/core/raon_q4nx.cpp
     src/core/cpu_linear_executor.cpp
     src/core/raon_model.cpp
 )
+if(RAON_HAVE_XRT)
+    list(APPEND RAON_CORE_SOURCES src/core/xrt_linear_executor.cpp)
+    message(STATUS "XRT NPU offload enabled (XRT headers: ${RAON_XRT_INCLUDE_DIR})")
+else()
+    message(STATUS "XRT NPU offload disabled (CPU AVX-512 executor only)")
+endif()
+
+add_library(raon_core STATIC ${RAON_CORE_SOURCES})
 target_include_directories(raon_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
     "${FLM_REF_DIR}/src/include"
 )
+if(RAON_HAVE_XRT)
+    target_compile_definitions(raon_core PUBLIC RAON_HAS_XRT=1)
+    if(WIN32)
+        target_compile_definitions(raon_core PRIVATE __WINDOWS__=1)
+    endif()
+    target_include_directories(raon_core PRIVATE
+        "${RAON_XRT_INCLUDE_DIR}"
+    )
+    target_link_libraries(raon_core PUBLIC
+        "${RAON_XRT_LIB_DIR}/xrt_coreutil.lib"
+        "${FLM_REF_DIR}/src/lib/xrt/aiebu_static.lib"
+    )
+    if(MSVC)
+        # Ensure XRT headers pick standard C++ <any> instead of Boost.
+        target_compile_options(raon_core PRIVATE /Zc:__cplusplus)
+    endif()
+endif()
 if(MSVC)
     target_compile_definitions(raon_core PUBLIC
         WIN32_LEAN_AND_MEAN

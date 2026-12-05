@@ -1,4 +1,6 @@
 #include "raon_model.hpp"
+#include "raon_q4nx.hpp"
+#include "xrt_linear_executor.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,22 +32,122 @@ size_t argmax_bf16(const raon::bf16_t* logits, size_t n) {
     return best_idx;
 }
 
+double cosine_bf16(const raon::bf16_t* a, const raon::bf16_t* b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = raon::bf16_to_f32(a[i]);
+        const double y = raon::bf16_to_f32(b[i]);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
 void write_f32_bin(const std::filesystem::path& path, const float* data, size_t count) {
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(float)));
 }
 
+#ifdef RAON_HAS_XRT
+bool run_npu_gemm_unit_tests(
+    const std::filesystem::path& model_dir,
+    const std::string& mm_xclbin_path) {
+    raon::Q4NXReader q4nx;
+    q4nx.open((model_dir / "model.q4nx").string());
+
+    raon::FixedThreadPool pool(4);
+    raon::CpuAvx512LinearExecutor cpu_exec(pool);
+
+    raon::XrtExecutorConfig cfg;
+    cfg.mm_xclbin_path = mm_xclbin_path;
+    cfg.npu_min_tokens = 1;
+    raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
+    if (!npu_exec.is_npu_active()) {
+        std::cout << "[SKIP] NPU GEMM unit tests (XRT disabled via env)\n";
+        return true;
+    }
+
+    struct Case {
+        std::string name;
+        raon::Q4KView view;
+    };
+    const std::vector<Case> cases = {
+        {"ple_emb_proj (6144x1536)", q4nx.get_q4k("model.per_layer_inputs.embedding_projection")},
+        {"layer0.rda.qkvgf_a (8320x1536)", q4nx.get_q4k("model.layers.0.self_attn.qkvgf_a_proj.weight")},
+        {"layer3.mla.q_b (6144x512)", q4nx.get_q4k("model.layers.3.self_attn.q_b_proj.weight")},
+        {"layer0.mlp.gate_up (12288x1536)", q4nx.get_q4k("model.layers.0.mlp.gate_up_proj.weight")},
+    };
+
+    for (const auto& c : cases) {
+        npu_exec.prepare_q4k_weight(c.view);
+    }
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    for (size_t m_tokens : {size_t{28}, size_t{512}}) {
+        for (const auto& c : cases) {
+            std::vector<raon::bf16_t> x(m_tokens * c.view.cols);
+            for (auto& v : x) v = raon::f32_to_bf16_rne(nd(rng));
+
+            std::vector<raon::bf16_t> y_cpu(m_tokens * c.view.rows);
+            std::vector<raon::bf16_t> y_npu(m_tokens * c.view.rows);
+
+            const auto tc0 = std::chrono::steady_clock::now();
+            cpu_exec.linear_q4k(x.data(), c.view, y_cpu.data(), m_tokens);
+            const auto tc1 = std::chrono::steady_clock::now();
+
+            // Warmup once, then measure
+            npu_exec.linear_q4k(x.data(), c.view, y_npu.data(), m_tokens);
+            const auto tn0 = std::chrono::steady_clock::now();
+            npu_exec.linear_q4k(x.data(), c.view, y_npu.data(), m_tokens);
+            const auto tn1 = std::chrono::steady_clock::now();
+
+            const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+            const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), y_cpu.size());
+            std::cout << "  [NPU GEMM M=" << m_tokens << "] " << c.name
+                      << " cos=" << cos << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+            if (cos < 0.995) {
+                std::cerr << "FAIL: NPU GEMM parity cosine < 0.995 on " << c.name << "\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "[PASS] Direct NPU vs CPU Q4_K GEMM unit parity (dispatches="
+              << npu_exec.npu_dispatch_count() << ")\n";
+    return true;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    try {
+    std::cout << std::unitbuf;
     if (argc < 4) {
-        std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>\n";
+        std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
+                     " [--npu <mm.xclbin_path>] [--bench]\n";
         return 1;
     }
 
     const std::filesystem::path model_dir = argv[1];
     const std::filesystem::path summary_path = argv[2];
     const std::filesystem::path out_dir = argv[3];
+    std::string mm_xclbin_path;
+    bool run_bench = false;
+
+    for (int i = 4; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--npu" && i + 1 < argc) {
+            mm_xclbin_path = argv[++i];
+        } else if (arg == "--bench") {
+            run_bench = true;
+        }
+    }
+
     std::filesystem::create_directories(out_dir);
 
     std::ifstream sum_in(summary_path);
@@ -56,12 +159,31 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> prompt_ids = summary.at("input_ids").get<std::vector<int32_t>>();
     const int32_t expected_top1 = summary.at("top_16_next_tokens").at(0).at("id").get<int32_t>();
 
+#ifdef RAON_HAS_XRT
+    if (!mm_xclbin_path.empty()) {
+        std::cout << "Running direct NPU vs CPU Q4_K GEMM tests...\n";
+        if (!run_npu_gemm_unit_tests(model_dir, mm_xclbin_path)) {
+            return 10;
+        }
+    }
+#endif
+
     raon::RaonModel model;
     const auto t_load0 = std::chrono::steady_clock::now();
     model.load(model_dir.string(), 4096);
+#ifdef RAON_HAS_XRT
+    if (!mm_xclbin_path.empty()) {
+        raon::XrtExecutorConfig xcfg;
+        xcfg.mm_xclbin_path = mm_xclbin_path;
+        xcfg.npu_min_tokens = 16;
+        model.set_linear_executor(
+            std::make_unique<raon::XrtNpuLinearExecutor>(model.thread_pool(), xcfg));
+    }
+#endif
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
-    std::cout << "Loaded model in " << load_ms << " ms\n";
+    const bool npu_active = model.linear_executor()->is_npu_active();
+    std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false") << ")\n";
 
     // 1. Prefill full prompt & trace last-token layers
     std::unordered_map<std::string, std::vector<float>> traced;
@@ -69,10 +191,12 @@ int main(int argc, char** argv) {
         traced[name].assign(data, data + count);
     };
 
+    const uint64_t disp_before = model.linear_executor()->npu_dispatch_count();
     const auto t_pre0 = std::chrono::steady_clock::now();
     const raon::bf16_t* logits_pre = model.prefill(prompt_ids.data(), prompt_ids.size(), trace_cb);
     const auto t_pre1 = std::chrono::steady_clock::now();
     const double pre_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+    const uint64_t disp_prefill = model.linear_executor()->npu_dispatch_count() - disp_before;
 
     const size_t V = model.config().vocab_size;
     std::vector<raon::bf16_t> logits_pre_copy(logits_pre, logits_pre + V);
@@ -89,8 +213,8 @@ int main(int argc, char** argv) {
 
     const int32_t top1_pre = static_cast<int32_t>(argmax_bf16(logits_pre_copy.data(), V));
     std::cout << "Prefill (" << prompt_ids.size() << " tok) in " << pre_ms << " ms ("
-              << (prompt_ids.size() * 1000.0 / pre_ms) << " tok/s) -> top1=" << top1_pre
-              << " (oracle=" << expected_top1 << ")\n";
+              << (prompt_ids.size() * 1000.0 / pre_ms) << " tok/s, npu_dispatches=" << disp_prefill
+              << ") -> top1=" << top1_pre << " (oracle=" << expected_top1 << ")\n";
 
     write_f32_bin(out_dir / "cpp_last_logits.bin", logits_f32.data(), V);
     for (const auto& [name, vec] : traced) {
@@ -99,6 +223,10 @@ int main(int argc, char** argv) {
 
     if (top1_pre != expected_top1) {
         std::cerr << "FAIL: top1 mismatch: got " << top1_pre << " expected " << expected_top1 << "\n";
+        return 3;
+    }
+    if (npu_active && prompt_ids.size() >= 16 && disp_prefill < 103) {
+        std::cerr << "FAIL: expected >=103 NPU dispatches for prefill, got " << disp_prefill << "\n";
         return 3;
     }
 
@@ -124,7 +252,6 @@ int main(int argc, char** argv) {
     const double dec_toks = (gen_ids.size() > 1) ? ((gen_ids.size() - 1) * 1000.0 / dec_ms) : 0.0;
     std::cout << "Decode (" << (gen_ids.size() - 1) << " tok) in " << dec_ms << " ms (" << dec_toks << " tok/s)\n";
 
-    // Capture first 4 tokens post-checkpoint and verify restore() reproduces bit-exact logits
     model.restore();
     std::vector<raon::bf16_t> first_run_logits(V);
     {
@@ -148,22 +275,77 @@ int main(int argc, char** argv) {
         const float d = std::fabs(raon::bf16_to_f32(logits_split[i]) - raon::bf16_to_f32(logits_pre_copy[i]));
         if (d > max_diff) max_diff = d;
     }
-    std::cout << "[PASS] prefill(N) vs prefill(N-1)+forward(1) max_abs_diff=" << max_diff << "\n";
-    if (max_diff > 1e-3f) {
-        std::cerr << "FAIL: split prefill/forward mismatch > 1e-3\n";
+    const int32_t top1_split = static_cast<int32_t>(argmax_bf16(logits_split, V));
+    const double split_cos = cosine_bf16(logits_split, logits_pre_copy.data(), V);
+    std::cout << "[PASS] prefill(N) vs prefill(N-1)+forward(1) top1=" << top1_split
+              << " cos=" << split_cos << " max_abs_diff=" << max_diff << "\n";
+    const double min_split_cos = npu_active ? 0.98 : 0.9999;
+    if (top1_split != expected_top1 || split_cos < min_split_cos) {
+        std::cerr << "FAIL: split prefill/forward parity mismatch\n";
+        return 6;
+    }
+    if (!npu_active && max_diff > 1e-3f) {
+        std::cerr << "FAIL: CPU split prefill/forward max_abs_diff > 1e-3\n";
         return 6;
     }
 
+    // 4. NPU >255 consecutive dispatches stability test (3 * 103 = 309 launches)
+    if (npu_active && prompt_ids.size() >= 16) {
+        const uint64_t stress_start_disp = model.linear_executor()->npu_dispatch_count();
+        for (int iter = 0; iter < 3; ++iter) {
+            model.clear_context();
+            const raon::bf16_t* lg = model.prefill(prompt_ids.data(), prompt_ids.size());
+            const int32_t t1 = static_cast<int32_t>(argmax_bf16(lg, V));
+            if (t1 != expected_top1) {
+                std::cerr << "FAIL: NPU stress iter " << iter << " top1 mismatch " << t1 << "\n";
+                return 7;
+            }
+        }
+        const uint64_t stress_disps = model.linear_executor()->npu_dispatch_count() - stress_start_disp;
+        std::cout << "[PASS] NPU >255-dispatch stress test passed (" << stress_disps << " consecutive launches)\n";
+    }
+
+    // 5. Optional prefill benchmark at L=28, 128, 512
+    nlohmann::json bench_json = nlohmann::json::object();
+    if (run_bench) {
+        std::cout << "Running prefill benchmarks...\n";
+        for (size_t L : {size_t{28}, size_t{128}, size_t{512}}) {
+            std::vector<int32_t> ids(L);
+            for (size_t i = 0; i < L; ++i) {
+                ids[i] = prompt_ids[i % prompt_ids.size()];
+            }
+            model.clear_context();
+            const auto tb0 = std::chrono::steady_clock::now();
+            model.prefill(ids.data(), ids.size());
+            const auto tb1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+            const double tps = L * 1000.0 / ms;
+            std::cout << "  [BENCH L=" << L << "] " << ms << " ms (" << tps << " tok/s)\n";
+            bench_json[std::to_string(L)] = {{"ms", ms}, {"tok_per_s", tps}};
+        }
+    }
+
     nlohmann::json out_meta = {
+        {"npu_active", npu_active},
+        {"npu_prefill_dispatches", disp_prefill},
         {"top1_id", top1_pre},
         {"prefill_ms", pre_ms},
         {"decode_tok_per_s", dec_toks},
         {"greedy_generated_ids", gen_ids},
         {"split_max_abs_diff", max_diff},
+        {"split_cos", split_cos},
+        {"bench", bench_json},
     };
     std::ofstream meta_out(out_dir / "cpp_summary.json");
     meta_out << out_meta.dump(2);
 
     std::cout << "ALL RAON_CORE C++ TESTS PASSED\n";
     return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        return 99;
+    } catch (...) {
+        std::cerr << "UNKNOWN EXCEPTION\n";
+        return 98;
+    }
 }

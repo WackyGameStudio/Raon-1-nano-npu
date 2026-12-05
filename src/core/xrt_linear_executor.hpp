@@ -1,0 +1,65 @@
+#pragma once
+
+#include "linear_executor.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace raon {
+
+struct XrtExecutorConfig {
+    /// Non-owning borrowed `xclDeviceHandle` from host FLM extension context,
+    /// or nullptr to open local device(0) directly (standalone test mode).
+    void* borrowed_xcl_handle = nullptr;
+
+    /// Path to FastFlowLM `dequant_mm_512x512x512` `mm.xclbin` bitstream.
+    std::string mm_xclbin_path;
+
+    /// Minimum token batch M to dispatch on NPU (`m_tokens < npu_min_tokens`
+    /// falls back to CpuAvx512LinearExecutor). Can be overridden at runtime via
+    /// the `RAON_NPU_MIN_M` environment variable (`0` disables NPU offload).
+    size_t npu_min_tokens = 16;
+
+    bool enable_preemption = false;
+};
+
+#ifdef RAON_HAS_XRT
+
+/// AMD XDNA 2 (`aie2p`) Q4_K GEMM executor backed by FastFlowLM's shipped
+/// `dequant_mm_512x512x512` (`mm.xclbin`) XRT kernel, with CPU AVX-512 fallback
+/// for single-token decode and non-Q4_K / unaligned projections.
+class XrtNpuLinearExecutor final : public ILinearExecutor {
+public:
+    XrtNpuLinearExecutor(FixedThreadPool& pool, const XrtExecutorConfig& cfg);
+    ~XrtNpuLinearExecutor() override;
+
+    XrtNpuLinearExecutor(const XrtNpuLinearExecutor&) = delete;
+    XrtNpuLinearExecutor& operator=(const XrtNpuLinearExecutor&) = delete;
+
+    void prepare_q4k_weight(const Q4KView& w) override;
+
+    bool is_npu_active() const noexcept override;
+    uint64_t npu_dispatch_count() const noexcept override;
+
+    void linear_q4k(
+        const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
+
+    void linear_q8_npu(
+        const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) override;
+
+    void linear_q8_rowmajor_f32(
+        const float* x, const Q8RowMajorView& w, float* y, size_t m_tokens) override;
+
+    void linear_bf16_f32(
+        const bf16_t* x, const BF16View& w, float* y, size_t m_tokens) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+#endif  // RAON_HAS_XRT
+
+}  // namespace raon

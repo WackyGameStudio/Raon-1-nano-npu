@@ -52,6 +52,14 @@ public:
 
     void load(const std::string& model_dir, uint32_t max_context_length);
 
+    /// Replace the active linear executor (e.g., XrtNpuLinearExecutor) and
+    /// pre-prepare Q4_K weights on it when the model is already loaded.
+    void set_linear_executor(std::unique_ptr<ILinearExecutor> executor);
+    void prepare_weights_for_executor();
+    ILinearExecutor* linear_executor() noexcept { return linear_.get(); }
+    const ILinearExecutor* linear_executor() const noexcept { return linear_.get(); }
+    FixedThreadPool& thread_pool() noexcept { return pool_; }
+
     void clear_context();
     void set_context_length(int32_t context_length);
     void update_max_length(uint32_t max_length);
@@ -161,10 +169,29 @@ private:
         float* conv_hist,
         bf16_t* out);
 
+    void run_rda_core_step(
+        size_t layer_idx,
+        const bf16_t* branch_in,
+        const bf16_t* rda_in_proj,
+        bf16_t* rda_out);
+
     void run_rda_step(
         size_t layer_idx,
         const bf16_t* branch_in,
         bf16_t* branch_out);
+
+    void prepare_mla_q_and_kv(
+        const LayerWeights& lw,
+        size_t ctx_pos,
+        const bf16_t* mla_in_proj,
+        bf16_t* q_lat_out);
+
+    void run_mla_attn_step(
+        size_t layer_idx,
+        size_t kv_len,
+        const bf16_t* q_buf,
+        const bf16_t* g_raw,
+        bf16_t* ctx_out);
 
     void run_mla_step(
         size_t layer_idx,
@@ -176,7 +203,18 @@ private:
         const float* per_layer_vec,
         bf16_t* stream_bf16);
 
+    void compute_ple_token(
+        int32_t token_id,
+        const bf16_t* ple_proj_tok,
+        float* per_layer_out);
+
+    const bf16_t* compute_final_logits(
+        const bf16_t* stream_bf16,
+        const LayerTraceCallback& trace);
+
     const bf16_t* step_token(int32_t token_id, bool emit_logits, const LayerTraceCallback& trace);
+
+    bool loaded_ = false;
 
     RaonConfig cfg_;
     uint32_t max_ctx_len_ = 32768;

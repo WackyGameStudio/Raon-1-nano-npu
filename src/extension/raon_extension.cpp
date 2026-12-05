@@ -2,13 +2,24 @@
 #include "AutoModel/model_extension.h"
 #include "raon_frontend.hpp"
 #include "raon_model.hpp"
+#include "xrt_linear_executor.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <limits.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -45,12 +56,83 @@ int guard(const flm_error_sink_v1* error, Fn&& fn) {
     return FLM_MODEL_EXTENSION_STATUS_ERROR;
 }
 
+std::filesystem::path host_executable_dir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len > 0 && len < std::size(buf)) {
+        return std::filesystem::path(buf).parent_path();
+    }
+    return {};
+#else
+    char buf[PATH_MAX]{};
+    const ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return std::filesystem::path(buf).parent_path();
+    }
+    return {};
+#endif
+}
+
+std::string resolve_mm_xclbin(const flm_backend_create_context_v1& ctx) {
+    namespace fs = std::filesystem;
+    if (const char* env_xclbin = std::getenv("RAON_MM_XCLBIN"); env_xclbin && *env_xclbin) {
+        std::error_code ec;
+        if (fs::is_regular_file(env_xclbin, ec)) return env_xclbin;
+    }
+    const fs::path ext_root(to_string(ctx.extension_root));
+    const fs::path asset_root(to_string(ctx.asset_root));
+    const fs::path exe_dir = host_executable_dir();
+    const fs::path candidates[] = {
+        ext_root.empty() ? fs::path{} : (ext_root / "xclbins" / "mm.xclbin"),
+        asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "mm.xclbin"),
+        asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "Qwen3.5-2B-NPU2" / "mm.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / "xclbins" / "Qwen3.5-2B-NPU2" / "mm.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / "xclbins" / "Qwen3.5-4B-NPU2" / "mm.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / "xclbins" / "Qwen3.5-0.8B-NPU2" / "mm.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / ".." / "share" / "flm" / "xclbins" / "Qwen3.5-2B-NPU2" / "mm.xclbin"),
+    };
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (!p.empty() && fs::is_regular_file(p, ec)) {
+            return p.lexically_normal().string();
+        }
+    }
+    return {};
+}
+
 class RaonBackend {
 public:
     explicit RaonBackend(const flm_backend_create_context_v1& ctx) {
         const std::string model_path = to_string(ctx.model_path);
         const uint32_t max_ctx = ctx.context_length > 0 ? ctx.context_length : 32768u;
         model_.load(model_path, max_ctx);
+
+        std::string resolved_xclbin;
+#ifdef RAON_HAS_XRT
+        if (ctx.runtime_device_handle != nullptr &&
+            ctx.npu_runtime == FLM_MODEL_EXTENSION_NPU_RUNTIME_XRT) {
+            resolved_xclbin = resolve_mm_xclbin(ctx);
+            if (!resolved_xclbin.empty()) {
+                raon::XrtExecutorConfig xcfg;
+                xcfg.borrowed_xcl_handle = ctx.runtime_device_handle;
+                xcfg.mm_xclbin_path = resolved_xclbin;
+                xcfg.npu_min_tokens = 16;
+                xcfg.enable_preemption = (ctx.enable_preemption != 0);
+                model_.set_linear_executor(
+                    std::make_unique<raon::XrtNpuLinearExecutor>(model_.thread_pool(), xcfg));
+            }
+        }
+#endif
+        if (model_.linear_executor()->is_npu_active()) {
+            const std::filesystem::path xp(resolved_xclbin);
+            std::cout << "[raon1-nano-npu] XRT NPU offload active (mm.xclbin: "
+                      << xp.filename().string() << ")" << std::endl;
+        } else {
+            std::cout << "[raon1-nano-npu] XRT NPU offload inactive (CPU AVX-512 fallback)"
+                      << std::endl;
+        }
     }
 
     raon::RaonModel& model() noexcept { return model_; }
