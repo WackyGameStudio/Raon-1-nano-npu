@@ -945,6 +945,7 @@ int main(int argc, char** argv) {
     bool run_bench = false;
     bool test_long_ctx = false;
     bool test_prefix_cache = false;
+    bool skip_unit = false;
 
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -964,6 +965,8 @@ int main(int argc, char** argv) {
             test_long_ctx = true;
         } else if (arg == "--test-prefix-cache") {
             test_prefix_cache = true;
+        } else if (arg == "--skip-unit") {
+            skip_unit = true;
         }
     }
 
@@ -979,7 +982,7 @@ int main(int argc, char** argv) {
     const int32_t expected_top1 = summary.at("top_16_next_tokens").at(0).at("id").get<int32_t>();
 
 #ifdef RAON_HAS_XRT
-    if (!mm_xclbin_path.empty()) {
+    if (!mm_xclbin_path.empty() && !skip_unit) {
         std::cout << "Running direct NPU vs CPU Q4_K GEMM tests...\n";
         if (!run_npu_gemm_unit_tests(model_dir, mm_xclbin_path)) {
             return 10;
@@ -1579,6 +1582,57 @@ int main(int argc, char** argv) {
             {"spec_hits", dspec.hits},
             {"spec_misses", dspec.misses},
         };
+        // Also profile decode over 32 tokens after L=2048 context
+        model.clear_context();
+        model.clear_prefix_cache();
+        model.reset_speculation_stats();
+        {
+            std::vector<int32_t> ctx2k(2048);
+            for (size_t i = 0; i < 2048; ++i) ctx2k[i] = prompt_ids[i % prompt_ids.size()];
+            const raon::bf16_t* lg0 = model.prefill(ctx2k.data(), ctx2k.size());
+            cur = static_cast<int32_t>(argmax_bf16(lg0, V));
+        }
+        model.reset_profile();
+        const auto td2k0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < 32; ++s) {
+            const raon::bf16_t* lg = model.forward(cur);
+            cur = static_cast<int32_t>(argmax_bf16(lg, V));
+        }
+        const auto td2k1 = std::chrono::steady_clock::now();
+        const double dec2k_ms = std::chrono::duration<double, std::milli>(td2k1 - td2k0).count();
+        const double dec2k_tps = 32.0 * 1000.0 / dec2k_ms;
+        const auto dps2k = model.profile_stats();
+        const auto dspec2k = model.speculation_stats();
+        std::cout << "  [BENCH DECODE 32tok @ctx=2048] " << dec2k_ms << " ms (" << dec2k_tps << " tok/s)"
+                  << " | emb=" << dps2k.embed_ple_ms
+                  << " mhc=" << dps2k.mhc_ms
+                  << " rda_proj=" << dps2k.rda_qkv_proj_ms
+                  << " rda_core=" << dps2k.rda_core_ms
+                  << " mla_proj=" << dps2k.mla_proj_ms
+                  << " mla_attn=" << dps2k.mla_attn_ms
+                  << " mlp=" << dps2k.mlp_ms
+                  << " ple=" << dps2k.ple_gate_ms
+                  << " lm=" << dps2k.lm_head_ms
+                  << " mtp=" << dps2k.mtp_ms;
+        if (npu_active) {
+            std::cout << " | npu(h2d=" << dps2k.npu.h2d_ms
+                      << " ert=" << dps2k.npu.ert_ms
+                      << " d2h=" << dps2k.npu.d2h_ms
+                      << " disps=" << dps2k.npu.npu_dispatches
+                      << " cpu_fb=" << dps2k.npu.cpu_fallback_q4k_calls << ")";
+        }
+        if (dspec2k.cycles > 0) {
+            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses << ")";
+        }
+        std::cout << "\n";
+        bench_json["decode_32_at_2048"] = {
+            {"ms", dec2k_ms},
+            {"tok_per_s", dec2k_tps},
+            {"mla_attn_ms", dps2k.mla_attn_ms},
+            {"mtp_ms", dps2k.mtp_ms},
+            {"spec_cycles", dspec2k.cycles},
+            {"spec_hits", dspec2k.hits},
+        };
         model.set_profiling(false);
     }
 
@@ -1694,6 +1748,57 @@ int main(int argc, char** argv) {
             return 17;
         }
         std::cout << "[PASS] update_max_length(262144) succeeded (1.69 GiB MLA latent cache ready)\n";
+        // Also profile decode over 32 tokens after L=2048 context
+        model.clear_context();
+        model.clear_prefix_cache();
+        model.reset_speculation_stats();
+        {
+            std::vector<int32_t> ctx2k(2048);
+            for (size_t i = 0; i < 2048; ++i) ctx2k[i] = prompt_ids[i % prompt_ids.size()];
+            const raon::bf16_t* lg0 = model.prefill(ctx2k.data(), ctx2k.size());
+            cur = static_cast<int32_t>(argmax_bf16(lg0, V));
+        }
+        model.reset_profile();
+        const auto td2k0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < 32; ++s) {
+            const raon::bf16_t* lg = model.forward(cur);
+            cur = static_cast<int32_t>(argmax_bf16(lg, V));
+        }
+        const auto td2k1 = std::chrono::steady_clock::now();
+        const double dec2k_ms = std::chrono::duration<double, std::milli>(td2k1 - td2k0).count();
+        const double dec2k_tps = 32.0 * 1000.0 / dec2k_ms;
+        const auto dps2k = model.profile_stats();
+        const auto dspec2k = model.speculation_stats();
+        std::cout << "  [BENCH DECODE 32tok @ctx=2048] " << dec2k_ms << " ms (" << dec2k_tps << " tok/s)"
+                  << " | emb=" << dps2k.embed_ple_ms
+                  << " mhc=" << dps2k.mhc_ms
+                  << " rda_proj=" << dps2k.rda_qkv_proj_ms
+                  << " rda_core=" << dps2k.rda_core_ms
+                  << " mla_proj=" << dps2k.mla_proj_ms
+                  << " mla_attn=" << dps2k.mla_attn_ms
+                  << " mlp=" << dps2k.mlp_ms
+                  << " ple=" << dps2k.ple_gate_ms
+                  << " lm=" << dps2k.lm_head_ms
+                  << " mtp=" << dps2k.mtp_ms;
+        if (npu_active) {
+            std::cout << " | npu(h2d=" << dps2k.npu.h2d_ms
+                      << " ert=" << dps2k.npu.ert_ms
+                      << " d2h=" << dps2k.npu.d2h_ms
+                      << " disps=" << dps2k.npu.npu_dispatches
+                      << " cpu_fb=" << dps2k.npu.cpu_fallback_q4k_calls << ")";
+        }
+        if (dspec2k.cycles > 0) {
+            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses << ")";
+        }
+        std::cout << "\n";
+        bench_json["decode_32_at_2048"] = {
+            {"ms", dec2k_ms},
+            {"tok_per_s", dec2k_tps},
+            {"mla_attn_ms", dps2k.mla_attn_ms},
+            {"mtp_ms", dps2k.mtp_ms},
+            {"spec_cycles", dspec2k.cycles},
+            {"spec_hits", dspec2k.hits},
+        };
         model.set_profiling(false);
     }
 

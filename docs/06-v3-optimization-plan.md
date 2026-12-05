@@ -115,7 +115,7 @@
 | **M6B** | **지속 부하 원인 분해 & 임계값 재튜닝** | E-코어 `2.5K~4K` MLA + 호스트 샘플러 확인 | `Sampler(rln=-1)` 오버헤드 `0 ms` 확인, **`GameMode min_kv=2048`** 적용 (`+9.3~10.7%`) | **완료 / 적용** (`xrt_linear_executor.cpp`) |
 | **M6C** | **`<think>` 예산 강제 & 게임 NPC 프로파일** | `600~2,048+` 토큰 장문 추론 지연 | RPG NPC **`1.06~1.63 s`** (`34 tok/s`, `<tool_call>` 100%) + 초과 시 `think: false` 회수 | **완료 / 검증됨** |
 | **M7** | **`Raon1NanoMTP` ($k=1$) + $M=2$ GEMV + 섀도우 버퍼 (`forward` 투명 우회)** | $M=1$ 메모리 대역폭 천장 | C++ `@512`: **`51.44 tok/s`** (`GameMode 44.80`), `CLIcK-25` **`17/25`** (`42.23 tok/s`), NPC **`0.93~0.96s`** (`<tool_call> 50.4 tok/s`) | **완료 / `GO`** |
-| **M8** | **M7 이후 정밀 프로파일링 & 호스트/NPU 디스패치 튜닝** | $M=2$ 임계값 / `mtp_ms` / H2D·D2H·CPU 핫스팟 | M7 프로파일 기반 추가 가속 검증 | **다음 단계 착수** |
+| **M8** | **M7 이후 정밀 프로파일링 & 호스트/NPU 디스패치 튜닝** | $M=2$ 임계값 / `mhc`·`ple` 배리어 / CPU `Q8` 재사용 | C++ 64-tok: **`46.23 tok/s`** (`GameMode 42.01`), `@512`: **`52.10`** / `48.67`, NPC **`0.88~0.95s`**, `<tool_call>` **`53.6 tok/s`** | **완료 / `GO`** |
 | **보류** | `aie2p-launchlib` / `RDA` 전체 NPU화 | 초장문 콜드 프리필 / 호스트 동기 왕복 | 초장문 +10~20% / NPU 100% | **보류** (`G=2` + Prefix Cache로 현 ROI 낮음) |
 
 ---
@@ -255,6 +255,38 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 | **`GameMode` 256토큰 / 장문 (`2,973 tok`) / `<tool_call>`** | `34.94` / `26.98` / `30.85 tok/s` | **`37.94` / `31.56` / `41.76 tok/s`** | 장문 **`+17.0%`**, `<tool_call>` **`+35.4%`** |
 | **`GameMode` NPC (`budget_128 / 256 / 512 / 2048` 평균 지연)** | `1.63 / 1.14 / 1.16 / 1.06 s` (M6C) | **`1.27 / 0.94 / 0.93 / 0.96 s`** | **전 구간 `1초` 이내 응답**, `<tool_call> 50.1~50.4 tok/s`, `bf=0/20` |
 
-> **M8 개선 타깃 도출:** M7 1사이클(`MTP` + `step_2_tokens`)이 `Default` 기준 `~36.7 ms`(`M=1` `25.4 ms` 대비 `1.44x`)를 소모하고 있으며, 프로파일상 ① `Default` `cpu_fb=457` (`M=2` 소형 선형층 `<3 MB` 임계값 재검토), ② `mtp_predict_next_token` CPU 오버헤드(`259,840` 스칼라 argmax, `run_mla_attn_step_for_layer` 힙 할당, `decode_bo_x` 풀버퍼 싱크), ③ `GameMode` `@ctx=512` CPU `mla_attn=95.30 ms`가 핵심 최적화 대상입니다.
+> **M8 개선 타깃 도출:** M7 1사이클(`MTP` + `step_2_tokens`)이 `Default` 기준 `~36.7 ms`(`M=1` `25.4 ms` 대비 `1.44x`)를 소모하고 있으며, 프로파일상 ① `Default` `cpu_fb=457` (`M=2` 소형 선형층 `<3 MB` 임계값 재검토), ② `mtp_predict_next_token` CPU 오버헤드(`259,840` 스칼라 argmax, `run_mla_attn_step_for_layer` 힙 할당), ③ `mhc`/`ple`의 `T=2` 스레드풀 배리어(사이클당 264회) 및 `Q8` `m_tokens=2` 중복 읽기가 핵심 최적화 대상입니다.
+
+---
+
+## 11. M8 실측 결과 (임계값 스윕 · 호스트/CPU 벡터화 · $M=2$ 재사용 최적화)
+
+### 11.1 M7 이후 임계값 스윕 (`Default` & `GameMode`, `--bench`)
+* **`mla_decode_min_kv` 검증:**
+  * `Default` `@ctx=2048`에서는 4 P-코어의 CPU `run_mla_batch(2)` (`145.47 ms`, **`46.69 tok/s`**)가 NPU 2×1 오프로드(`248.77 ms`, `38.74 tok/s`)보다 압도적으로 빠르므로 **`mla_decode_min_kv = 32768`** 유지를 확정했습니다.
+  * `GameMode`는 `@ctx=512`에서는 CPU (`45.01 > 40.59 tok/s`), `@ctx>=2048`에서는 NPU MLA가 E-코어를 대체하므로 기존 **`min_kv = 2048`, `min_mb = 0`**이 전 구간 최적임을 재확인했습니다.
+* **$M = 1$ vs $M = 2$ 비대칭 임계값 발견 (`m2_decode_gemv_min_bytes`):**
+  * `M = 1`에서는 `3.0 MB`가 `1.5 MB`보다 빠르지만(`38.52 > 37.04 tok/s`), **$M = 2$ 마이크로 배치에서는 `1.5 MB` (`1,572,864 B`)가 `rda.o_proj`/`mla.q_b` (`1.73 MB`)를 NPU로 통합해 `Default` 64-tok 속도를 `+7.3%` 향상**시킵니다. [xrt_linear_executor.cpp](../src/core/xrt_linear_executor.cpp)에서 `m_tokens == 1` (`3 MB`)과 `m_tokens == 2` (`1.5 MB`) 임계값을 분리 적용했습니다.
+
+### 11.2 적용된 M8 호스트/CPU/실행기 최적화 ([raon_model.cpp](../src/core/raon_model.cpp), [cpu_linear_executor.cpp](../src/core/cpu_linear_executor.cpp))
+1. **초소형 `T <= 4` 스레드풀 배리어 264회/사이클 제거:** `run_mhc_route_batch`, `run_mhc_agg_norm_batch`, `run_mhc_mix_batch`, `run_ple_gate_batch`의 소규모 벡터 루프를 `T <= 4`일 때 인라인 실행하고, `step_2_tokens`의 2× `run_ple_gate`를 `run_ple_gate_batch(L, 2, ...)`로 통합.
+   * **실측 절감 (`32tok @ctx=512`):** `Default` `mhc` **`47.67 → 15.11 ms (-68.3%)`**, `ple` **`23.04 → 14.83 ms (-35.6%)`** / `GameMode` `mhc` **`49.98 → 20.35 ms (-59.3%)`**, `ple` **`31.38 → 16.82 ms (-46.4%)`**.
+2. **CPU `Q8`/`BF16` $M = 2$ 2-토큰 가중치 재사용 (`compute_q8_rowmajor_block`, `compute_bf16_f32_block` `t + 2 <= m_tokens`):** `mhc.phi`, `ple_gate`, `ple_proj`, `rda.f_b_proj`, `rda.b_w_proj`의 사이클당 **`~28.5 MB`** 중복 가중치 읽기·역양자화 제거.
+3. **AVX-512 벡터화 & 힙 할당 제거:** `argmax_bf16_avx512`(`259,840` 로짓), `compute_normed_hidden_with_weight`, `decode_q8_row_to_bf16` AVX-512 전환, `run_mla_attn_step_for_layer`·`mtp_populate_kv_range` 재사용 스크래치 버퍼화, `step_2_tokens` NPU MLA 경로 레지스터 `W_UK`/`W_UV` 2-토큰 공유.
+
+### 11.3 `v2.0.2 (Q8_NPU)` → `M6 (Q4_K)` → `M7 (MTP)` → `M8` 종합 실측 비교
+
+| 워크로드 / 지표 | `v2.0.2 (Q8_NPU)` | `M6A/B/C (Q4_K)` | `M7 (MTP)` | **`M8` (최종)** | 비고 / 향상 |
+|---|---:|---:|---:|---:|---|
+| **C++ `Default` Decode 64-tok (`28-tok prompt`)** | - | `38.26 tok/s` (`MTP=OFF`) | `40.92 tok/s` | **`46.23 tok/s`** | vs `MTP=OFF` **`+18.3%`~`+20.8%`** |
+| **C++ `Default` Decode `@ctx=512 / 2048` (`32tok`)** | `32.56 tok/s` (`@512`) | `35.47 tok/s` (`@512`) | `51.44` / `46.69 tok/s` | **`52.10` / `45.91 tok/s`** | vs `v2.0.2 @512` **`+60.0%`** |
+| **C++ `GameMode` Decode 64-tok (`64/64` 일치)** | - | `33.10 tok/s` (`MTP=OFF`) | `37.77 tok/s` | **`42.01 tok/s`** | vs `MTP=OFF` **`+22.0%`~`+26.9%`** |
+| **C++ `GameMode` `@ctx=512 / 2048` (`32tok`)** | `29.1 tok/s` (`@512`) | `31.52 tok/s` (`@512`) | `44.80` / `37.68 tok/s` | **`48.67` / `39.46 tok/s`** | vs `v2.0.2 @512` **`+67.3%`** |
+| **라이브 `flm.exe` `Default` 단문 / 256토큰 한국어** | `35.30` / `32.68 tok/s` | `41.58` / `37.68 tok/s` | `42.26` / `41.48 tok/s` | **`42.98` / `42.55 tok/s`** | vs `v2.0.2` **`+21.8%` / `+30.2%`** |
+| **라이브 `flm.exe` `Default` `<tool_call>` / `3K` 장문** | - | `39.21` / `31.00 tok/s` | **`49.31`** / `37.04 tok/s` | **`48.48` / `38.26 tok/s`** | vs M6A/M6B **`+23.6%` / `+23.4%`** |
+| **라이브 `flm.exe` `GameMode` 256토큰 / `<tool_call>` / `3K`** | `-` / `-` / `21.82 tok/s` (`4K`) | `34.15` / `-` / `27.40 tok/s` | `37.94` / `41.76` / `31.56 tok/s` | **`40.87` / `46.20` / `33.74 tok/s`** | vs `MTP=OFF` **`+17% ~ +50%`** |
+| **라이브 `GameMode` NPC (`budget_512` / 무제한 평균)** | - | `1.16 s` / `1.06 s` | `0.93 s` / `0.96 s` | **`0.89 s` / `0.88 s`** (`<tool_call> 53.6 tok/s`) | **모두 `1초` 미만** (`-23.3%` vs M6C) |
+| **모델 용량 / 한국어 정확도 (`CLIcK-25`)** | `3,372 MB` / `16/25` | `3,179 MB` / `17/25` | `3,215 MB` / `17/25` (`42.23 tok/s`) | **`3,215 MB` (`MTP` 포함) / `Q8_NPU` 회귀 `PASS`** | **`-157 MB` / `+1문항`** (`CLIcK` M7 `+134%`) |
+
 
 

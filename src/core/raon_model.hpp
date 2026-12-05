@@ -326,6 +326,8 @@ private:
         bf16_t* stream_bf16);
 
     void compute_normed_hidden(const bf16_t* stream_bf16, bf16_t* out_normed);
+    void compute_normed_hidden_with_weight(
+        const bf16_t* stream_bf16, const bf16_t* norm_weight, bf16_t* out_normed);
 
     void mtp_populate_kv_range(
         const bf16_t* next_embeds,
@@ -478,6 +480,9 @@ private:
     std::vector<float> ple_gated_buf_;
     std::vector<float> ple_delta_raw_buf_;
     std::vector<bf16_t> ple_delta_bf16_buf_;
+    std::vector<bf16_t> mla_step_q_full_buf_;
+    std::vector<float> mla_step_attn_lat_buf_;
+    std::vector<float> mla_step_scores_buf_;
 
     // MTP (layer 24) + M=2 internal 1-token lookahead state
     bool has_mtp_ = false;
@@ -519,6 +524,9 @@ private:
     std::vector<float> m2_rda_fa_buf_;
     std::vector<float> m2_rda_decay_buf_;
     std::vector<float> m2_rda_bw_buf_;
+    std::vector<float> m2_ple_mean_buf_;
+    std::vector<float> m2_ple_gated_buf_;
+    std::vector<float> m2_ple_delta_raw_buf_;
     std::vector<bf16_t> mtp_kv_eh_buf_;
     std::vector<bf16_t> mtp_kv_hidden_buf_;
     std::vector<bf16_t> mtp_kv_stream_buf_;
@@ -526,6 +534,9 @@ private:
     std::vector<bf16_t> mtp_kv_mla_in_buf_;
     std::vector<float> mtp_kv_mhc_flat_;
     std::vector<float> mtp_kv_mhc_phi_;
+    std::vector<float> mtp_kv_h_pre_;
+    std::vector<float> mtp_kv_h_post_;
+    std::vector<float> mtp_kv_h_res_;
 
     bool use_wy_rda_ = true;
     bool use_unabsorbed_mla_ = true;

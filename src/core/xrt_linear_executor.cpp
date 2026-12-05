@@ -828,6 +828,7 @@ struct XrtNpuLinearExecutor::Impl {
     bool mla_prefill_enabled = false;
     bool mla_decode_enabled = false;
     size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
+    size_t m2_decode_gemv_min_bytes = 1536 * 1024;
     size_t mla_prefill_min_kv = 256;
     size_t mla_decode_min_kv = 32768;
     size_t mla_kv_window = kMlaDefaultKvWindow;
@@ -979,9 +980,10 @@ struct XrtNpuLinearExecutor::Impl {
             }
         }
         if (pool.game_mode() || parse_env_truthy(std::getenv("RAON_GAME_MODE"))) {
-            // Game-coexistence mode: offload all Q4_K M=1 decode GEMVs to NPU to avoid CPU wakeups,
+            // Game-coexistence mode: offload all Q4_K M=1/M=2 decode GEMVs to NPU to avoid CPU wakeups,
             // and offload MLA decode (>=2048) where NPU beats E-core CPU Shared-KV (+9-11% measured).
             decode_gemv_min_bytes = 0;
+            m2_decode_gemv_min_bytes = 0;
             mla_decode_min_kv = std::min<size_t>(mla_decode_min_kv, 2048);
         }
         if (const char* env_mla_dec = std::getenv("RAON_MLA_DECODE_NPU_MIN_KV")) {
@@ -991,11 +993,20 @@ struct XrtNpuLinearExecutor::Impl {
                 mla_decode_min_kv = static_cast<size_t>(parsed);
             }
         }
+        m2_decode_gemv_min_bytes = std::min<size_t>(decode_gemv_min_bytes, 1536 * 1024);
         if (const char* env_dmb = std::getenv("RAON_DECODE_NPU_MIN_MB")) {
             char* end = nullptr;
             const double parsed_mb = std::strtod(env_dmb, &end);
             if (end != env_dmb && parsed_mb >= 0.0) {
                 decode_gemv_min_bytes = static_cast<size_t>(parsed_mb * 1024.0 * 1024.0);
+                m2_decode_gemv_min_bytes = decode_gemv_min_bytes;
+            }
+        }
+        if (const char* env_m2_dmb = std::getenv("RAON_M2_DECODE_NPU_MIN_MB")) {
+            char* end = nullptr;
+            const double parsed_mb = std::strtod(env_m2_dmb, &end);
+            if (end != env_m2_dmb && parsed_mb >= 0.0) {
+                m2_decode_gemv_min_bytes = static_cast<size_t>(parsed_mb * 1024.0 * 1024.0);
             }
         }
         bool disable_mla_env = false;
@@ -1156,7 +1167,7 @@ struct XrtNpuLinearExecutor::Impl {
         return inserted->second;
     }
 
-    PreparedDecodeWeight* prepare_decode_gemv_locked(const Q4KView& w, bool force = false) {
+    PreparedDecodeWeight* prepare_decode_gemv_locked(const Q4KView& w, size_t min_bytes) {
         if (!decode_gemv_enabled || !w.data || w.rows == 0 || w.cols == 0) {
             return nullptr;
         }
@@ -1164,7 +1175,7 @@ struct XrtNpuLinearExecutor::Impl {
             (w.rows % kQ4nxRows) != 0) {
             return nullptr;
         }
-        if (!force && q4k_bytes(w.rows, w.cols) < decode_gemv_min_bytes) {
+        if (q4k_bytes(w.rows, w.cols) < min_bytes) {
             return nullptr;
         }
         auto existing = decode_weights.find(w.data);
@@ -2195,7 +2206,7 @@ XrtNpuLinearExecutor::~XrtNpuLinearExecutor() = default;
 void XrtNpuLinearExecutor::prepare_q4k_weight(const Q4KView& w) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->prepare_locked(w, false);
-    impl_->prepare_decode_gemv_locked(w, false);
+    impl_->prepare_decode_gemv_locked(w, std::min(impl_->decode_gemv_min_bytes, impl_->m2_decode_gemv_min_bytes));
 }
 
 void XrtNpuLinearExecutor::prepare_q4k_swiglu_weight(const Q4KView& w) {
@@ -2378,7 +2389,10 @@ void XrtNpuLinearExecutor::linear_q4k(
 
     if ((m_tokens == 1 || m_tokens == 2) && impl_->enabled && impl_->decode_gemv_enabled) {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (Impl::PreparedDecodeWeight* dw = impl_->prepare_decode_gemv_locked(w, false)) {
+        const size_t min_bytes = (m_tokens == 2)
+            ? impl_->m2_decode_gemv_min_bytes
+            : impl_->decode_gemv_min_bytes;
+        if (Impl::PreparedDecodeWeight* dw = impl_->prepare_decode_gemv_locked(w, min_bytes)) {
             if (m_tokens == 1) {
                 impl_->execute_decode_gemv_locked(*dw, x, y);
             } else {

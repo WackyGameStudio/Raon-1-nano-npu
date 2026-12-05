@@ -121,6 +121,29 @@ void compute_q8_rowmajor_block(
         }
         t += 4;
     }
+    if (t + 2 <= m_tokens) {
+        const float* x0 = x + (t + 0) * cols;
+        const float* x1 = x + (t + 1) * cols;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const int8_t* qr = w.q + r * cols;
+            const float* sr = w.scale + r * groups;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            for (size_t g = 0; g < groups; ++g) {
+                const size_t c = g * kQ4nxGroup;
+                const __m512 vs = _mm512_set1_ps(sr[g]);
+                const __m512 w_lo = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c), vs);
+                acc0 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x0 + c), acc0);
+                acc1 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x1 + c), acc1);
+
+                const __m512 w_hi = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c + 16), vs);
+                acc0 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x0 + c + 16), acc0);
+                acc1 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x1 + c + 16), acc1);
+            }
+            y[(t + 0) * rows + r] = hsum_f32_v(acc0);
+            y[(t + 1) * rows + r] = hsum_f32_v(acc1);
+        }
+        t += 2;
+    }
     for (; t < m_tokens; ++t) {
         const float* xr = x + t * cols;
         float* yr = y + t * rows;
@@ -201,6 +224,29 @@ void compute_bf16_f32_block(
             y[(t + 6) * rows + r] = s6;
             y[(t + 7) * rows + r] = s7;
         }
+    }
+    if (t + 2 <= m_tokens) {
+        const bf16_t* x0 = x + (t + 0) * cols;
+        const bf16_t* x1 = x + (t + 1) * cols;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const bf16_t* wr = w.data + r * cols;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            size_t c = 0;
+            for (; c + 16 <= cols; c += 16) {
+                const __m512 wv = load_bf16_16_as_f32_v(wr + c);
+                acc0 = _mm512_fmadd_ps(load_bf16_16_as_f32_v(x0 + c), wv, acc0);
+                acc1 = _mm512_fmadd_ps(load_bf16_16_as_f32_v(x1 + c), wv, acc1);
+            }
+            float s0 = hsum_f32_v(acc0), s1 = hsum_f32_v(acc1);
+            for (; c < cols; ++c) {
+                const float wv = bf16_to_f32(wr[c]);
+                s0 += bf16_to_f32(x0[c]) * wv;
+                s1 += bf16_to_f32(x1[c]) * wv;
+            }
+            y[(t + 0) * rows + r] = s0;
+            y[(t + 1) * rows + r] = s1;
+        }
+        t += 2;
     }
     for (; t < m_tokens; ++t) {
         const bf16_t* xr = x + t * cols;
