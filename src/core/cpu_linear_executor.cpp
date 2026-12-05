@@ -1,7 +1,9 @@
 #include "linear_executor.hpp"
+#include "avx512_math.hpp"
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -9,9 +11,7 @@ namespace raon {
 namespace {
 
 inline __m512 load_bf16_16_as_f32(const bf16_t* p) noexcept {
-    const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-    const __m512i v32 = _mm512_cvtepu16_epi32(v16);
-    return _mm512_castsi512_ps(_mm512_slli_epi32(v32, 16));
+    return load_bf16_16_as_f32_v(p);
 }
 
 inline __m512 load_u8_16_as_f32(const uint8_t* p) noexcept {
@@ -21,13 +21,204 @@ inline __m512 load_u8_16_as_f32(const uint8_t* p) noexcept {
 }
 
 inline __m512 load_i8_16_as_f32(const int8_t* p) noexcept {
-    const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-    const __m512i v32 = _mm512_cvtepi8_epi32(v8);
-    return _mm512_cvtepi32_ps(v32);
+    return load_i8_16_as_f32_v(p);
 }
 
 inline float hsum_f32(__m512 v) noexcept {
-    return _mm512_reduce_add_ps(v);
+    return hsum_f32_v(v);
+}
+
+void compute_q8_rowmajor_block(
+    const float* x,
+    const Q8RowMajorView& w,
+    float* y,
+    size_t m_tokens,
+    size_t r_begin,
+    size_t r_end) noexcept {
+    const size_t cols = w.cols;
+    const size_t rows = w.rows;
+    const size_t groups = cols / kQ4nxGroup;
+
+    size_t t = 0;
+    for (; t + 8 <= m_tokens; t += 8) {
+        const float* x0 = x + (t + 0) * cols;
+        const float* x1 = x + (t + 1) * cols;
+        const float* x2 = x + (t + 2) * cols;
+        const float* x3 = x + (t + 3) * cols;
+        const float* x4 = x + (t + 4) * cols;
+        const float* x5 = x + (t + 5) * cols;
+        const float* x6 = x + (t + 6) * cols;
+        const float* x7 = x + (t + 7) * cols;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const int8_t* qr = w.q + r * cols;
+            const float* sr = w.scale + r * groups;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+            __m512 acc4 = _mm512_setzero_ps(), acc5 = _mm512_setzero_ps();
+            __m512 acc6 = _mm512_setzero_ps(), acc7 = _mm512_setzero_ps();
+            for (size_t g = 0; g < groups; ++g) {
+                const size_t c = g * kQ4nxGroup;
+                const __m512 vs = _mm512_set1_ps(sr[g]);
+                const __m512 w_lo = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c), vs);
+                acc0 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x0 + c), acc0);
+                acc1 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x1 + c), acc1);
+                acc2 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x2 + c), acc2);
+                acc3 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x3 + c), acc3);
+                acc4 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x4 + c), acc4);
+                acc5 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x5 + c), acc5);
+                acc6 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x6 + c), acc6);
+                acc7 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x7 + c), acc7);
+
+                const __m512 w_hi = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c + 16), vs);
+                acc0 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x0 + c + 16), acc0);
+                acc1 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x1 + c + 16), acc1);
+                acc2 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x2 + c + 16), acc2);
+                acc3 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x3 + c + 16), acc3);
+                acc4 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x4 + c + 16), acc4);
+                acc5 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x5 + c + 16), acc5);
+                acc6 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x6 + c + 16), acc6);
+                acc7 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x7 + c + 16), acc7);
+            }
+            y[(t + 0) * rows + r] = hsum_f32_v(acc0);
+            y[(t + 1) * rows + r] = hsum_f32_v(acc1);
+            y[(t + 2) * rows + r] = hsum_f32_v(acc2);
+            y[(t + 3) * rows + r] = hsum_f32_v(acc3);
+            y[(t + 4) * rows + r] = hsum_f32_v(acc4);
+            y[(t + 5) * rows + r] = hsum_f32_v(acc5);
+            y[(t + 6) * rows + r] = hsum_f32_v(acc6);
+            y[(t + 7) * rows + r] = hsum_f32_v(acc7);
+        }
+    }
+    if (t + 4 <= m_tokens) {
+        const float* x0 = x + (t + 0) * cols;
+        const float* x1 = x + (t + 1) * cols;
+        const float* x2 = x + (t + 2) * cols;
+        const float* x3 = x + (t + 3) * cols;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const int8_t* qr = w.q + r * cols;
+            const float* sr = w.scale + r * groups;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+            for (size_t g = 0; g < groups; ++g) {
+                const size_t c = g * kQ4nxGroup;
+                const __m512 vs = _mm512_set1_ps(sr[g]);
+                const __m512 w_lo = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c), vs);
+                acc0 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x0 + c), acc0);
+                acc1 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x1 + c), acc1);
+                acc2 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x2 + c), acc2);
+                acc3 = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(x3 + c), acc3);
+
+                const __m512 w_hi = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c + 16), vs);
+                acc0 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x0 + c + 16), acc0);
+                acc1 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x1 + c + 16), acc1);
+                acc2 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x2 + c + 16), acc2);
+                acc3 = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(x3 + c + 16), acc3);
+            }
+            y[(t + 0) * rows + r] = hsum_f32_v(acc0);
+            y[(t + 1) * rows + r] = hsum_f32_v(acc1);
+            y[(t + 2) * rows + r] = hsum_f32_v(acc2);
+            y[(t + 3) * rows + r] = hsum_f32_v(acc3);
+        }
+        t += 4;
+    }
+    for (; t < m_tokens; ++t) {
+        const float* xr = x + t * cols;
+        float* yr = y + t * rows;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const int8_t* qr = w.q + r * cols;
+            const float* sr = w.scale + r * groups;
+            __m512 acc = _mm512_setzero_ps();
+            for (size_t g = 0; g < groups; ++g) {
+                const size_t c = g * kQ4nxGroup;
+                const __m512 vs = _mm512_set1_ps(sr[g]);
+                const __m512 w_lo = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c), vs);
+                const __m512 w_hi = _mm512_mul_ps(load_i8_16_as_f32_v(qr + c + 16), vs);
+                acc = _mm512_fmadd_ps(w_lo, _mm512_loadu_ps(xr + c), acc);
+                acc = _mm512_fmadd_ps(w_hi, _mm512_loadu_ps(xr + c + 16), acc);
+            }
+            yr[r] = hsum_f32_v(acc);
+        }
+    }
+}
+
+void compute_bf16_f32_block(
+    const bf16_t* x,
+    const BF16View& w,
+    float* y,
+    size_t m_tokens,
+    size_t r_begin,
+    size_t r_end) noexcept {
+    const size_t cols = w.cols;
+    const size_t rows = w.rows;
+
+    size_t t = 0;
+    for (; t + 8 <= m_tokens; t += 8) {
+        const bf16_t* x0 = x + (t + 0) * cols;
+        const bf16_t* x1 = x + (t + 1) * cols;
+        const bf16_t* x2 = x + (t + 2) * cols;
+        const bf16_t* x3 = x + (t + 3) * cols;
+        const bf16_t* x4 = x + (t + 4) * cols;
+        const bf16_t* x5 = x + (t + 5) * cols;
+        const bf16_t* x6 = x + (t + 6) * cols;
+        const bf16_t* x7 = x + (t + 7) * cols;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const bf16_t* wr = w.data + r * cols;
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+            __m512 acc4 = _mm512_setzero_ps(), acc5 = _mm512_setzero_ps();
+            __m512 acc6 = _mm512_setzero_ps(), acc7 = _mm512_setzero_ps();
+            size_t c = 0;
+            for (; c + 16 <= cols; c += 16) {
+                const __m512 wv = load_bf16_16_as_f32_v(wr + c);
+                acc0 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x0 + c), acc0);
+                acc1 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x1 + c), acc1);
+                acc2 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x2 + c), acc2);
+                acc3 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x3 + c), acc3);
+                acc4 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x4 + c), acc4);
+                acc5 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x5 + c), acc5);
+                acc6 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x6 + c), acc6);
+                acc7 = _mm512_fmadd_ps(wv, load_bf16_16_as_f32_v(x7 + c), acc7);
+            }
+            float s0 = hsum_f32_v(acc0), s1 = hsum_f32_v(acc1), s2 = hsum_f32_v(acc2), s3 = hsum_f32_v(acc3);
+            float s4 = hsum_f32_v(acc4), s5 = hsum_f32_v(acc5), s6 = hsum_f32_v(acc6), s7 = hsum_f32_v(acc7);
+            for (; c < cols; ++c) {
+                const float wv = bf16_to_f32(wr[c]);
+                s0 += bf16_to_f32(x0[c]) * wv;
+                s1 += bf16_to_f32(x1[c]) * wv;
+                s2 += bf16_to_f32(x2[c]) * wv;
+                s3 += bf16_to_f32(x3[c]) * wv;
+                s4 += bf16_to_f32(x4[c]) * wv;
+                s5 += bf16_to_f32(x5[c]) * wv;
+                s6 += bf16_to_f32(x6[c]) * wv;
+                s7 += bf16_to_f32(x7[c]) * wv;
+            }
+            y[(t + 0) * rows + r] = s0;
+            y[(t + 1) * rows + r] = s1;
+            y[(t + 2) * rows + r] = s2;
+            y[(t + 3) * rows + r] = s3;
+            y[(t + 4) * rows + r] = s4;
+            y[(t + 5) * rows + r] = s5;
+            y[(t + 6) * rows + r] = s6;
+            y[(t + 7) * rows + r] = s7;
+        }
+    }
+    for (; t < m_tokens; ++t) {
+        const bf16_t* xr = x + t * cols;
+        float* yr = y + t * rows;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const bf16_t* wr = w.data + r * cols;
+            __m512 acc = _mm512_setzero_ps();
+            size_t c = 0;
+            for (; c + 16 <= cols; c += 16) {
+                acc = _mm512_fmadd_ps(load_bf16_16_as_f32_v(xr + c), load_bf16_16_as_f32_v(wr + c), acc);
+            }
+            float sum = hsum_f32_v(acc);
+            for (; c < cols; ++c) {
+                sum += bf16_to_f32(xr[c]) * bf16_to_f32(wr[c]);
+            }
+            yr[r] = sum;
+        }
+    }
 }
 
 void compute_q4k_pblock_range(
@@ -263,102 +454,45 @@ void CpuAvx512LinearExecutor::linear_q8_npu(
 
 void CpuAvx512LinearExecutor::linear_q8_rowmajor_f32(
     const float* x, const Q8RowMajorView& w, float* y, size_t m_tokens) {
-    const size_t groups = w.cols / kQ4nxGroup;
-    if (m_tokens >= 8 && w.rows < 64) {
-        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+    if (m_tokens >= 16 && w.rows < 64) {
+        const size_t raw_grain = std::max<size_t>(8, m_tokens / (pool_.num_threads() * 2));
+        const size_t t_grain = ((raw_grain + 7) / 8) * 8;
         pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
-            for (size_t tok = tb; tok < te; ++tok) {
-                const float* xr = x + tok * w.cols;
-                float* yr = y + tok * w.rows;
-                for (size_t r = 0; r < w.rows; ++r) {
-                    const int8_t* qr = w.q + r * w.cols;
-                    const float* sr = w.scale + r * groups;
-                    float sum = 0.0f;
-                    for (size_t g = 0; g < groups; ++g) {
-                        const int8_t* qg = qr + g * kQ4nxGroup;
-                        const float* xg = xr + g * kQ4nxGroup;
-                        const __m512 d0 = _mm512_mul_ps(load_i8_16_as_f32(qg), _mm512_loadu_ps(xg));
-                        const __m512 d1 = _mm512_mul_ps(load_i8_16_as_f32(qg + 16), _mm512_loadu_ps(xg + 16));
-                        sum += sr[g] * hsum_f32(_mm512_add_ps(d0, d1));
-                    }
-                    yr[r] = sum;
-                }
-            }
+            compute_q8_rowmajor_block(x + tb * w.cols, w, y + tb * w.rows, te - tb, 0, w.rows);
         });
         return;
     }
 
-    const size_t grain = w.rows >= 64 ? std::max<size_t>(8, w.rows / (pool_.num_threads() * 2)) : w.rows;
+    if (w.rows < 64) {
+        compute_q8_rowmajor_block(x, w, y, m_tokens, 0, w.rows);
+        return;
+    }
 
+    const size_t grain = std::max<size_t>(8, w.rows / (pool_.num_threads() * 2));
     pool_.parallel_for(w.rows, grain, [&](size_t r_begin, size_t r_end) {
-        for (size_t tok = 0; tok < m_tokens; ++tok) {
-            const float* xr = x + tok * w.cols;
-            float* yr = y + tok * w.rows;
-            for (size_t r = r_begin; r < r_end; ++r) {
-                const int8_t* qr = w.q + r * w.cols;
-                const float* sr = w.scale + r * groups;
-                float sum = 0.0f;
-                for (size_t g = 0; g < groups; ++g) {
-                    const int8_t* qg = qr + g * kQ4nxGroup;
-                    const float* xg = xr + g * kQ4nxGroup;
-                    const __m512 d0 = _mm512_mul_ps(load_i8_16_as_f32(qg), _mm512_loadu_ps(xg));
-                    const __m512 d1 = _mm512_mul_ps(load_i8_16_as_f32(qg + 16), _mm512_loadu_ps(xg + 16));
-                    sum += sr[g] * hsum_f32(_mm512_add_ps(d0, d1));
-                }
-                yr[r] = sum;
-            }
-        }
+        compute_q8_rowmajor_block(x, w, y, m_tokens, r_begin, r_end);
     });
 }
 
 void CpuAvx512LinearExecutor::linear_bf16_f32(
     const bf16_t* x, const BF16View& w, float* y, size_t m_tokens) {
-    const size_t cols = w.cols;
-    const size_t rows = w.rows;
-    if (m_tokens >= 8 && rows < 64) {
-        const size_t t_grain = std::max<size_t>(1, m_tokens / (pool_.num_threads() * 2));
+    if (m_tokens >= 16 && w.rows < 64) {
+        const size_t raw_grain = std::max<size_t>(8, m_tokens / (pool_.num_threads() * 2));
+        const size_t t_grain = ((raw_grain + 7) / 8) * 8;
         pool_.parallel_for(m_tokens, t_grain, [&](size_t tb, size_t te) {
-            for (size_t tok = tb; tok < te; ++tok) {
-                const bf16_t* xr = x + tok * cols;
-                float* yr = y + tok * rows;
-                for (size_t r = 0; r < rows; ++r) {
-                    const bf16_t* wr = w.data + r * cols;
-                    __m512 acc = _mm512_setzero_ps();
-                    size_t c = 0;
-                    for (; c + 16 <= cols; c += 16) {
-                        acc = _mm512_fmadd_ps(load_bf16_16_as_f32(xr + c), load_bf16_16_as_f32(wr + c), acc);
-                    }
-                    float sum = hsum_f32(acc);
-                    for (; c < cols; ++c) {
-                        sum += bf16_to_f32(xr[c]) * bf16_to_f32(wr[c]);
-                    }
-                    yr[r] = sum;
-                }
-            }
+            compute_bf16_f32_block(x + tb * w.cols, w, y + tb * w.rows, te - tb, 0, w.rows);
         });
         return;
     }
 
-    const size_t grain = rows >= 64 ? std::max<size_t>(8, rows / (pool_.num_threads() * 2)) : rows;
+    if (w.rows < 64) {
+        compute_bf16_f32_block(x, w, y, m_tokens, 0, w.rows);
+        return;
+    }
 
-    pool_.parallel_for(rows, grain, [&](size_t r_begin, size_t r_end) {
-        for (size_t tok = 0; tok < m_tokens; ++tok) {
-            const bf16_t* xr = x + tok * cols;
-            float* yr = y + tok * rows;
-            for (size_t r = r_begin; r < r_end; ++r) {
-                const bf16_t* wr = w.data + r * cols;
-                __m512 acc = _mm512_setzero_ps();
-                size_t c = 0;
-                for (; c + 16 <= cols; c += 16) {
-                    acc = _mm512_fmadd_ps(load_bf16_16_as_f32(xr + c), load_bf16_16_as_f32(wr + c), acc);
-                }
-                float sum = hsum_f32(acc);
-                for (; c < cols; ++c) {
-                    sum += bf16_to_f32(xr[c]) * bf16_to_f32(wr[c]);
-                }
-                yr[r] = sum;
-            }
-        }
+    const size_t grain = std::max<size_t>(8, w.rows / (pool_.num_threads() * 2));
+    pool_.parallel_for(w.rows, grain, [&](size_t r_begin, size_t r_end) {
+        compute_bf16_f32_block(x, w, y, m_tokens, r_begin, r_end);
     });
 }
 

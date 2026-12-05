@@ -216,3 +216,54 @@ Built natively via WSL2 (`mlir-aie` + Peano + `xclbinutil`) from `kernels/raon_m
   - `long_200plus` (`24 prompt -> 256 tok`): `prefill_speed_tps = 210.38 tok/s`, **`decoding_speed_tps = 32.19 tok/s`**.
   - `long_prefill_600` (`633 prompt -> 26 tok`): **`prefill_speed_tps = 547.47 tok/s`** (TTFT `1.156 s`), **`decoding_speed_tps = 32.35 tok/s`**.
 
+---
+
+## 8. Track 3B Milestone 4 Results: AVX-512 Math, 8-Token Blocked GEMM & Zero-`hsum` WY RDA
+
+### 8.1 Architectural Decision & Host CPU Optimization
+An architectural feasibility audit of FLM's `gate_delta_net_prefill` (`gdn_chunked.h`, scalar decay with 32-lane hi/lo limbs) confirmed that Raon-1-nano's per-key vector decay (`alpha[128]`, `gate_lower_bound = -5.0`) and `128x128` recurrent state cannot remain co-resident in 64 KB AIE2p CT L1 alongside working chunk buffers without heavy context-switching overhead and missing native BF16 matmul tiling. Instead of compiling a memory-bound custom RDA bitstream, Milestone 4 eliminates the four remaining CPU bottlenecks directly on the Zen 5 AVX-512 host:
+
+1. **Shared Vectorized Math Primitives (`src/core/avx512_math.hpp`):**
+   - Header-only AVX-512 helpers (`load_bf16_16_as_f32_v`, `load_i8_16_as_f32_v`, `pack_f32_16_to_bf16_rne_v`, `round_f32_16_bf16_v`, `hsum_f32_v`) plus Cody-Waite degree-6 `exp_f32_avx512`, `sigmoid_f32_avx512`, `silu_f32_avx512`, and `gelu_tanh_f32_avx512`.
+2. **Zero-`hsum` Transposed-State WY RDA (`src/core/raon_model.cpp`):**
+   - `run_rda_wy_batch` (`kChunk = 16`): Transposes per-head state (`S_T[128][128]`) and `conv1d` weights/history (`qw_t`, `q_hist`, etc.), runs AVX-512 Step A (`conv1d + silu + norm + alpha`), eliminates inner horizontal reductions via vertical-FMA `4x4` ZMM halves in Step C, vectorizes Step F (`o_norm` + `sigmoid_f32_avx512`), and performs vertical-FMA Step G (`S_T` update) before writing back `S` and `conv_base`.
+   - `run_rda_core_step` (`M = 1` decode): Vectorized 8-ZMM L2 norm, `exp_f32_avx512` alpha, 8-ZMM `S[v, k]` delta update, and vectorized `o_norm` + sigmoid gate (`rda_core` decode `113.04 -> 65.77 ms`, **1.72x**).
+3. **8-Token Register-Blocked Q8/BF16 GEMM (`src/core/cpu_linear_executor.cpp`):**
+   - Added 8-token register-blocked (`4`-token and `1`-token remainders) `compute_q8_rowmajor_block` and `compute_bf16_f32_block`, removing inner per-group `hsum_f32` stalls, with 8-token aligned `t_grain` / row-parallel dispatch and direct single-thread execution for `<64` rows and `<16` tokens (`M = 1` decode).
+4. **L3-Tiled `mHC`/`PLE` & Vectorized MLA D2H Unpack (`src/core/raon_model.cpp`, `src/core/xrt_linear_executor.cpp`):**
+   - Tiled `run_mhc_route_batch` (`kMhcTile = 64`) and `run_ple_gate_batch` (`kPleTile = 128`) for L3 cache residency with vectorized `gelu_tanh_f32_avx512` in PLE Step 3, and vectorized MLA gated unpack (`sigmoid_f32_avx512` + `pack_f32_16_to_bf16_rne_v`) in `execute_mla_prefill_locked`.
+
+### 8.2 Verification & Parity (`ALL RAON_CORE C++ TESTS PASSED`)
+- **CPU WY vs Serial RDA Parity (`raon_core_test.exe`, `npu_dispatches = 0`):**
+  - Prompt prefill (`28 tok`): **`top1 = 171038 == oracle`** (`590.638 ms`), WY vs Serial **`cos = 0.999553`** (`max_abs_diff = 0.5625`), `checkpoint()`/`restore()` bit-exact PASS, `prefill(N)` vs `prefill(N-1)+forward(1)` `cos = 0.999829`.
+  - Long-context parity (`L = 512`): WY vs Serial **`top1 = 626 == 626`**, **`cos = 0.999956`** (`layer_0_rda cos = 1.0`, `layer_23_mla cos = 0.999908`); Unabsorbed vs Absorbed MLA `top1 = 626`, `cos = 0.999374`.
+- **Full NPU Suite Parity (`mm_rtm2_glu` + `raon_decode_gemv` + `raon_mla_prefill`):**
+  - Prompt prefill (`28 tok`): **`top1 = 171038 == oracle`** (`115.801 ms`, `241.794 tok/s`, `npu_dispatches = 104`), greedy decode (23 tok) **`32.9902 tok/s`**.
+  - Full-model `L = 512` NPU MLA vs Absorbed CPU MLA: **`top1 = 626 == 626`**, **`cos = 0.999268`**.
+  - Direct NPU vs CPU MLA unit parity (`cos = 0.995452–0.998968`), Q4_K GEMM unit parity (`dispatches = 30`), unified decode GEMV + MLP + `lm_head` parity, `checkpoint()`/`restore()` bit-exact, `prefill(N)` vs `prefill(N-1)+forward(1)` `cos = 0.998276`, and **312 consecutive NPU launches** PASS (`cpu_fb = 0`).
+
+### 8.3 Milestone 3 -> Milestone 4 Performance Comparison & Cumulative Gains
+
+| Metric | Phase 2.5 Baseline | Milestone 3 (`raon_mla_prefill`) | Milestone 4 (AVX-512 + Blocked) | M3 -> M4 Speedup | Cumulative vs P2.5 |
+|---|---:|---:|---:|---:|---:|
+| Prefill `L = 28` | `104.45 tok/s` (`268.1 ms`) | — | **`271.84 tok/s`** (`103.00 ms`) | — | **2.60x** |
+| Prefill `L = 128` | — | — | **`591.29 tok/s`** (`216.48 ms`) | — | — |
+| Prefill `L = 512` | `278.12 tok/s` (`1840.9 ms`) | `568.12 tok/s` (`901.21 ms`) | **`836.29 tok/s`** (`612.23 ms`) | **1.47x** | **3.01x** |
+| Prefill `L = 2048` | — | `603.65 tok/s` (`3392.68 ms`) | **`797.16 tok/s`** (`2569.14 ms`) | **1.32x** | — |
+| Prefill `L = 4096` | `133.61 tok/s` (`30655.4 ms`) | `580.84 tok/s` (`7051.83 ms`) | **`735.99 tok/s`** (`5565.32 ms`) | **1.27x** | **5.51x** |
+| Decode `32tok @ctx=512` | `23.57 tok/s` | `31.75 tok/s` (`1007.96 ms`) | **`31.81 tok/s`** (`1005.91 ms`, 23-tok **`32.99 tok/s`**) | **1.00x** | **1.35x** |
+
+- **Per-Stage Breakdown Changes (Milestone 3 -> Milestone 4):**
+  - `L = 512`: `rda_core` `320.88 -> 139.92 ms` (**2.29x**), `ple` `197.51 -> 117.63 ms` (**1.68x**), `mhc` `110.86 -> 98.49 ms`, `mla_attn` `73.38 -> 54.41 ms`.
+  - `L = 2048`: `rda_core` `1085.98 -> 572.78 ms` (**1.90x**), `ple` `692.21 -> 471.33 ms` (**1.47x**), `mhc` `420.61 -> 391.60 ms`, `mla_attn` `475.19 -> 411.81 ms`.
+  - `L = 4096`: `rda_core` `2080.50 -> 1146.81 ms` (**1.81x**), `ple` `1329.93 -> 933.43 ms` (**1.42x**), `mhc` `830.88 -> 776.65 ms`, `mla_attn` `1397.27 -> 1284.84 ms`.
+  - `DECODE 32tok @ctx=512`: `rda_core` `113.04 -> 65.77 ms` (**1.72x**).
+
+### 8.4 Live `flm.exe` HTTP Server Verification (`--ctx-len 8192`)
+- **Command:** `flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --port 52629 --ctx-len 8192`
+- **Startup Banner:** `[raon1-nano-npu] XRT NPU offload active (mm.xclbin: mm_rtm2_glu.xclbin, decode_gemv: raon_decode_gemv.xclbin, mla_prefill: raon_mla_prefill.xclbin)` (loaded in `1.10 s`).
+- **`short_ko` (`20 prompt -> 12 tok`, wall `0.513 s`):** `prefill_speed_tps = 143.58 tok/s` (`prefill_duration_ttft = 0.139 s`), **`decoding_speed_tps = 35.30 tok/s`**, coherent answer (`'한국의 수도는 서울입니다.'`).
+- **`long_200plus` (`33 prompt -> 256 tok`, wall `8.056 s`):** `prefill_speed_tps = 295.09 tok/s` (`prefill_duration_ttft = 0.112 s`), **`decoding_speed_tps = 32.68 tok/s`**.
+- **`long_prefill_600` (`735 prompt -> 60 tok`, wall `2.969 s`):** **`prefill_speed_tps = 750.31 tok/s`** (`prefill_duration_ttft = 0.980 s` vs Milestone 3's `547.47 tok/s`), **`decoding_speed_tps = 30.53 tok/s`**, coherent single-line Korean summary.
+
+

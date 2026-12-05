@@ -1,4 +1,5 @@
 #include "xrt_linear_executor.hpp"
+#include "avx512_math.hpp"
 
 #include <array>
 #include "npu_utils/npu_utils.hpp"
@@ -1464,9 +1465,13 @@ struct XrtNpuLinearExecutor::Impl {
                     bf16_t* dst = out_tok_major + t * out_tok_stride + h * kMlaDV;
                     if (gate_in != nullptr) {
                         const bf16_t* gh = gate_in + t * gate_row_stride + gate_col_offset + h * kMlaDV;
-                        for (size_t d = 0; d < kMlaDV; ++d) {
-                            const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
-                            dst[d] = f32_to_bf16_rne(bf16_to_f32(src_o[d]) * bf16_to_f32(gate_bf16));
+                        for (size_t d = 0; d < kMlaDV; d += 16) {
+                            const __m512 ov = load_bf16_16_as_f32_v(src_o + d);
+                            const __m512 gv = round_f32_16_bf16_v(
+                                sigmoid_f32_avx512(load_bf16_16_as_f32_v(gh + d)));
+                            _mm256_storeu_si256(
+                                reinterpret_cast<__m256i*>(dst + d),
+                                pack_f32_16_to_bf16_rne_v(_mm512_mul_ps(ov, gv)));
                         }
                     } else {
                         std::memcpy(dst, src_o, kMlaDV * sizeof(bf16_t));
