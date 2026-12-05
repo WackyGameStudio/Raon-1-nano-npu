@@ -1,51 +1,185 @@
 #define FLM_MODEL_EXTENSION_IMPLEMENTATION
 #include "AutoModel/model_extension.h"
+#include "raon_frontend.hpp"
+#include "raon_model.hpp"
 
-#include <cstring>
+#include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <string>
 #include <string_view>
 
 namespace {
 
 constexpr const char* kExtensionName = "raon1-nano-npu";
-constexpr const char* kExtensionVersion = "0.1.0";
+constexpr const char* kExtensionVersion = "0.2.0";
 constexpr const char* kFamily = "raon1_nano";
 constexpr const char* kBackend = "flm_npu";
 constexpr const char* kProvider = "raon1_nano_ext";
 constexpr int32_t kForcedEosIds[] = {259202, 259200};
 
-void set_error_message(const flm_error_sink_v1* error, std::string_view msg) noexcept {
-    if (error && error->set_error) {
-        error->set_error(error->context, msg.data(), msg.size());
+std::string to_string(flm_span_v1 s) {
+    return s.data ? std::string(static_cast<const char*>(s.data), s.size) : std::string();
+}
+
+void set_error(const flm_error_sink_v1* sink, std::string_view msg) noexcept {
+    if (sink && sink->set_error) {
+        sink->set_error(sink->context, msg.data(), msg.size());
     }
 }
 
-int create_backend_stub(
-    void* /*factory_context*/,
-    const flm_backend_create_context_v1* /*context*/,
-    flm_backend_instance_v1* /*instance*/,
-    const flm_error_sink_v1* error) {
-    set_error_message(
-        error,
-        "raon1_nano backend is currently a Phase 0 stub; runtime execution is planned for Phase 2.");
-    return FLM_MODEL_EXTENSION_STATUS_UNSUPPORTED;
+template <class Fn>
+int guard(const flm_error_sink_v1* error, Fn&& fn) {
+    try {
+        std::forward<Fn>(fn)();
+        return FLM_MODEL_EXTENSION_STATUS_OK;
+    } catch (const std::invalid_argument& e) {
+        set_error(error, e.what());
+        return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    } catch (const std::exception& e) {
+        set_error(error, e.what());
+    } catch (...) {
+        set_error(error, "unknown raon1-nano-npu backend exception");
+    }
+    return FLM_MODEL_EXTENSION_STATUS_ERROR;
 }
 
-int create_frontend_stub(
-    void* /*factory_context*/,
-    const flm_frontend_create_context_v1* /*context*/,
-    flm_model_frontend_v1* /*frontend*/,
+class RaonBackend {
+public:
+    explicit RaonBackend(const flm_backend_create_context_v1& ctx) {
+        const std::string model_path = to_string(ctx.model_path);
+        const uint32_t max_ctx = ctx.context_length > 0 ? ctx.context_length : 32768u;
+        model_.load(model_path, max_ctx);
+    }
+
+    raon::RaonModel& model() noexcept { return model_; }
+
+private:
+    raon::RaonModel model_;
+};
+
+int cb_forward(void* obj, int32_t token, flm_bf16_view_v1* out, const flm_error_sink_v1* err) {
+    if (!obj || !out) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        auto& m = static_cast<RaonBackend*>(obj)->model();
+        const raon::bf16_t* logits = m.forward(token);
+        *out = {logits, m.config().vocab_size};
+    });
+}
+
+int cb_prefill(void* obj, const int32_t* tokens, size_t count,
+               const flm_prefill_payload_v1* payload, flm_bf16_view_v1* out,
+               const flm_error_sink_v1* err) {
+    if (!obj || (!tokens && count != 0) || !out) {
+        return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    }
+    if (payload && payload->object) {
+        return FLM_MODEL_EXTENSION_STATUS_UNSUPPORTED;
+    }
+    return guard(err, [&] {
+        auto& m = static_cast<RaonBackend*>(obj)->model();
+        const raon::bf16_t* logits = m.prefill(tokens, count);
+        *out = {logits, m.config().vocab_size};
+    });
+}
+
+int cb_set_context_length(void* obj, int32_t len, const flm_error_sink_v1* err) {
+    if (!obj) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        static_cast<RaonBackend*>(obj)->model().set_context_length(len);
+    });
+}
+
+int cb_update_max_length(void* obj, uint32_t max_len, const flm_error_sink_v1* err) {
+    if (!obj) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        static_cast<RaonBackend*>(obj)->model().update_max_length(max_len);
+    });
+}
+
+int cb_clear_context(void* obj, const flm_error_sink_v1* err) {
+    if (!obj) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        static_cast<RaonBackend*>(obj)->model().clear_context();
+    });
+}
+
+int cb_get_context_length(void* obj, int32_t* len, const flm_error_sink_v1* err) {
+    if (!obj || !len) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        *len = static_cast<RaonBackend*>(obj)->model().get_current_context_length();
+    });
+}
+
+const flm_causal_lm_v1 kCausalLmTable = {
+    sizeof(flm_causal_lm_v1),
+    cb_forward,
+    cb_prefill,
+    cb_set_context_length,
+    cb_update_max_length,
+    cb_clear_context,
+    cb_get_context_length,
+};
+
+int cb_checkpoint(void* obj, int32_t* ckpt, const flm_error_sink_v1* err) {
+    if (!obj || !ckpt) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        *ckpt = static_cast<RaonBackend*>(obj)->model().checkpoint();
+    });
+}
+
+int cb_restore(void* obj, int32_t* ctx_len, const flm_error_sink_v1* err) {
+    if (!obj || !ctx_len) return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    return guard(err, [&] {
+        *ctx_len = static_cast<RaonBackend*>(obj)->model().restore();
+    });
+}
+
+const flm_backend_state_v1 kStateTable = {
+    sizeof(flm_backend_state_v1),
+    cb_checkpoint,
+    cb_restore,
+};
+
+const void* cb_query_capability(void* obj, uint32_t capability, uint32_t capability_abi) {
+    if (!obj) return nullptr;
+    if (capability == FLM_BACKEND_CAPABILITY_STATE && capability_abi == FLM_BACKEND_STATE_ABI_V1) {
+        return &kStateTable;
+    }
+    return nullptr;
+}
+
+int create_backend(
+    void*,
+    const flm_backend_create_context_v1* context,
+    flm_backend_instance_v1* instance,
     const flm_error_sink_v1* error) {
-    set_error_message(
-        error,
-        "raon1_nano frontend is currently a Phase 0 stub; runtime execution is planned for Phase 2.");
-    return FLM_MODEL_EXTENSION_STATUS_UNSUPPORTED;
+    if (!context ||
+        context->struct_size < FLM_BACKEND_CREATE_CONTEXT_V1_MIN_SIZE ||
+        !instance ||
+        instance->struct_size < FLM_BACKEND_INSTANCE_V1_MIN_SIZE) {
+        return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
+    }
+    return guard(error, [&] {
+        const size_t cap = instance->struct_size;
+        auto backend = std::make_unique<RaonBackend>(*context);
+        instance->struct_size = std::min(cap, sizeof(*instance));
+        instance->object = backend.release();
+        instance->destroy = [](void* p) { delete static_cast<RaonBackend*>(p); };
+        instance->causal_lm = &kCausalLmTable;
+        instance->detail = {kExtensionName, std::char_traits<char>::length(kExtensionName)};
+        if (cap >= FLM_BACKEND_INSTANCE_V1_QUERY_CAPABILITY_SIZE) {
+            instance->query_capability = cb_query_capability;
+        }
+    });
 }
 
 int register_raon_extension(
     const flm_model_extension_registrar_v1* registrar,
     const flm_error_sink_v1* error) {
     if (!registrar || registrar->struct_size < FLM_MODEL_EXTENSION_REGISTRAR_V1_FRONTEND_SIZE) {
-        set_error_message(error, "Host registrar ABI is too old for raon1-nano-npu.");
+        set_error(error, "Host registrar ABI is too old for raon1-nano-npu.");
         return FLM_MODEL_EXTENSION_STATUS_INVALID_ARGUMENT;
     }
 
@@ -65,19 +199,18 @@ int register_raon_extension(
         kBackend,
         kProvider,
         &traits,
-        create_backend_stub,
+        create_backend,
         nullptr);
     if (backend_status != FLM_MODEL_EXTENSION_STATUS_OK) {
         return backend_status;
     }
 
-    const int frontend_status = registrar->register_frontend_provider(
+    return registrar->register_frontend_provider(
         registrar->host_context,
         kFamily,
         kProvider,
-        create_frontend_stub,
+        raon_ext::CreateFrontend,
         nullptr);
-    return frontend_status;
 }
 
 const flm_model_extension_v1 kExtensionDescriptor = {

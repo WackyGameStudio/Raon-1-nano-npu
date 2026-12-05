@@ -1,0 +1,234 @@
+#pragma once
+
+#include "bf16_math.hpp"
+#include "linear_executor.hpp"
+#include "raon_q4nx.hpp"
+#include "thread_pool.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace raon {
+
+struct RaonConfig {
+    uint32_t hidden_size = 1536;
+    uint32_t intermediate_size = 6144;
+    uint32_t num_hidden_layers = 24;
+    uint32_t num_attention_heads = 32;
+    uint32_t vocab_size = 259840;
+    uint32_t max_position_embeddings = 262144;
+    float rms_norm_eps = 1e-6f;
+    float mla_latent_norm_eps = 1e-6f;
+    float raon_mhc_selector_eps = 1e-5f;
+    float raon_mhc_post_factor = 2.0f;
+    uint32_t raon_mhc_streams = 4;
+
+    uint32_t q_lora_rank = 512;
+    uint32_t kv_lora_rank = 512;
+    uint32_t qk_nope_head_dim = 128;
+    uint32_t qk_rope_head_dim = 64;
+    uint32_t v_head_dim = 128;
+
+    uint32_t rda_num_heads = 16;
+    uint32_t rda_head_dim = 128;
+    uint32_t rda_conv_kernel = 4;
+    uint32_t rda_decay_rank = 128;
+    float rda_gate_lower_bound = -5.0f;
+
+    uint32_t per_layer_embedding_dim = 256;
+    std::vector<bool> is_rda_layer;
+};
+
+using LayerTraceCallback = std::function<void(const std::string& name, const float* data, size_t count)>;
+
+class RaonModel {
+public:
+    RaonModel();
+    ~RaonModel();
+
+    void load(const std::string& model_dir, uint32_t max_context_length);
+
+    void clear_context();
+    void set_context_length(int32_t context_length);
+    void update_max_length(uint32_t max_length);
+    int32_t get_current_context_length() const noexcept { return current_ctx_len_; }
+
+    /// Prefill `tokens` and return pointer to BF16 logits (`vocab_size` elements) for the last token.
+    const bf16_t* prefill(const int32_t* tokens, size_t count, const LayerTraceCallback& trace = nullptr);
+
+    /// Decode one token and return pointer to BF16 logits (`vocab_size` elements).
+    const bf16_t* forward(int32_t token, const LayerTraceCallback& trace = nullptr);
+
+    /// Save reversible state snapshot (19.27 MiB RDA+ShortConv + MLA seq_len) and return context length.
+    int32_t checkpoint();
+
+    /// Restore most recent snapshot and return restored context length.
+    int32_t restore();
+
+    const RaonConfig& config() const noexcept { return cfg_; }
+    uint32_t max_context_length() const noexcept { return max_ctx_len_; }
+
+private:
+    struct MhcWeights {
+        Q8RowMajorView phi;
+        float alpha_pre = 1.0f;
+        float alpha_post = 1.0f;
+        float b_pre[4]{};
+        float b_post[4]{};
+        float alpha_z = 1.0f;
+        float b_z[9]{};
+        float eta = 0.0f;
+    };
+
+    struct RdaWeights {
+        Q4KView qkvgf_a_proj;
+        Q4KView o_proj;
+        Q8RowMajorView f_b_proj;
+        BF16View b_w_proj;
+        BF16View q_conv1d;
+        BF16View k_conv1d;
+        BF16View v_conv1d;
+        const float* A_log = nullptr;
+        const float* dt_bias = nullptr;
+        BF16View o_norm;
+    };
+
+    struct MlaWeights {
+        Q4KView qkv_a_g_proj;
+        Q4KView q_b_proj;
+        Q4KView kv_b_proj;
+        Q4KView o_proj;
+        Q8RowMajorView w_uk;  // [32*128, 512]
+        Q8RowMajorView w_uv;  // [32*128, 512]
+        BF16View q_a_norm;
+        BF16View kv_a_norm;
+    };
+
+    struct LayerWeights {
+        bool is_rda = true;
+        int mla_cache_idx = -1;
+        int rda_state_idx = -1;
+
+        BF16View input_norm;
+        BF16View post_attn_norm;
+        MhcWeights attn_mhc;
+        MhcWeights mlp_mhc;
+
+        Q4KView mlp_gate_up;
+        Q4KView mlp_down;
+
+        Q8RowMajorView ple_gate;
+        Q8RowMajorView ple_proj;
+        BF16View ple_out_norm;
+
+        RdaWeights rda;
+        MlaWeights mla;
+    };
+
+    struct StateSnapshot {
+        bool valid = false;
+        int32_t ctx_len = 0;
+        std::vector<float> conv_states;
+        std::vector<float> rda_states;
+    };
+
+    void run_mhc_route(
+        const bf16_t* stream_bf16,
+        const MhcWeights& w,
+        float* h_pre_out,
+        float* h_post_out,
+        float* h_res_out);
+
+    void run_mhc_aggregate(
+        const bf16_t* stream_bf16,
+        const float* h_pre,
+        bf16_t* branch_in);
+
+    void run_mhc_mix(
+        const bf16_t* stream_bf16,
+        const bf16_t* branch_out,
+        const float* h_post,
+        const float* h_res,
+        bf16_t* stream_out);
+
+    void run_short_conv_step(
+        const bf16_t* raw_x,
+        const BF16View& w,
+        float* conv_hist,
+        bf16_t* out);
+
+    void run_rda_step(
+        size_t layer_idx,
+        const bf16_t* branch_in,
+        bf16_t* branch_out);
+
+    void run_mla_step(
+        size_t layer_idx,
+        const bf16_t* branch_in,
+        bf16_t* branch_out);
+
+    void run_ple_gate(
+        size_t layer_idx,
+        const float* per_layer_vec,
+        bf16_t* stream_bf16);
+
+    const bf16_t* step_token(int32_t token_id, bool emit_logits, const LayerTraceCallback& trace);
+
+    RaonConfig cfg_;
+    uint32_t max_ctx_len_ = 32768;
+    int32_t current_ctx_len_ = 0;
+
+    Q4NXReader q4nx_;
+    FixedThreadPool pool_;
+    std::unique_ptr<ILinearExecutor> linear_;
+
+    // Model-level weights
+    Q8RowMajorView embed_tokens_;
+    Q8RowMajorView ple_table_;
+    Q4KView ple_emb_proj_;
+    BF16View ple_proj_norm_;
+    BF16View final_norm_;
+    bool lm_head_is_q8_ = true;
+    Q8NpuView lm_head_q8_;
+    Q4KView lm_head_q4k_;
+
+    std::vector<LayerWeights> layers_;
+
+    // Hybrid KV / Recurrent states
+    // 18 RDA layers: conv_states [18 * 3 * 2048 * 3], rda_states [18 * 16 * 128 * 128]
+    std::vector<float> conv_states_;
+    std::vector<float> rda_states_;
+    // 6 MLA layers: latent_kv [6][max_ctx_len * 576] BF16 (6.75 KiB / token)
+    std::vector<std::vector<bf16_t>> mla_latent_cache_;
+    StateSnapshot snapshot_;
+
+    // Reusable per-token scratch buffers
+    std::vector<bf16_t> logits_buf_;
+    std::vector<bf16_t> stream_buf_;
+    std::vector<bf16_t> stream_next_buf_;
+    std::vector<bf16_t> branch_in_buf_;
+    std::vector<bf16_t> branch_out_buf_;
+    std::vector<bf16_t> embed_buf_;
+    std::vector<bf16_t> ple_proj_buf_;
+    std::vector<float> ple_per_layer_buf_;
+    std::vector<bf16_t> rda_in_proj_buf_;
+    std::vector<bf16_t> rda_q_buf_;
+    std::vector<bf16_t> rda_k_buf_;
+    std::vector<bf16_t> rda_v_buf_;
+    std::vector<bf16_t> rda_out_buf_;
+    std::vector<float> rda_decay_buf_;
+    std::vector<float> rda_bw_buf_;
+    std::vector<bf16_t> mla_in_proj_buf_;
+    std::vector<bf16_t> mla_q_lat_buf_;
+    std::vector<bf16_t> mla_q_buf_;
+    std::vector<bf16_t> mla_ctx_buf_;
+    std::vector<bf16_t> mlp_gate_up_buf_;
+    std::vector<bf16_t> mlp_act_buf_;
+    std::vector<float> mhc_phi_buf_;
+};
+
+}  // namespace raon

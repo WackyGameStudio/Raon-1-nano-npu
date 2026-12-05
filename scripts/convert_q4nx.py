@@ -26,7 +26,6 @@ from q4nx_packing import (
 )
 
 MODEL_FILES_TO_COPY = [
-    "config.json",
     "generation_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -277,7 +276,13 @@ def main() -> int:
     print(f"[3/4] Writing {len(q4nx)} tensors to {out_q4nx}...")
     save_file(q4nx, str(out_q4nx), metadata=metadata)
 
-    print("[4/4] Copying config & tokenizer artifacts and summarizing sizes...")
+    print("[4/4] Writing config.json & copying tokenizer artifacts and summarizing sizes...")
+    out_cfg = dict(cfg)
+    out_cfg.setdefault("flm_version", "1.0.14")
+    (out_dir / "config.json").write_text(
+        json.dumps(out_cfg, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     for fname in MODEL_FILES_TO_COPY:
         src = model_dir / fname
         if src.exists():
