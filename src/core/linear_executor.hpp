@@ -50,6 +50,26 @@ public:
     virtual void linear_q4k_decode_mlp(
         const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y);
 
+    /// True if custom NPU MLA prefill attention kernel is active.
+    virtual bool is_mla_prefill_npu_active() const noexcept { return false; }
+
+    /// Unabsorbed causal MHA/MLA prefill attention on NPU (`n_heads=32, d_qk=192, d_v=128`).
+    /// Returns true if executed on NPU, false to fall back to CPU AVX-512.
+    virtual bool mla_prefill_attention(
+        const bf16_t* /*q_tok_major*/,
+        const bf16_t* /*kv_exp_tok_major*/,
+        const bf16_t* /*k_pe_cache*/,
+        size_t /*latent_width*/,
+        size_t /*ctx_start*/,
+        size_t /*t_tokens*/,
+        float /*softmax_scale*/,
+        bf16_t* /*out_tok_major*/,
+        const bf16_t* /*gate_in*/ = nullptr,
+        size_t /*gate_row_stride*/ = 0,
+        size_t /*gate_col_offset*/ = 0) {
+        return false;
+    }
+
     /// Total number of NPU kernel dispatches executed so far.
     virtual uint64_t npu_dispatch_count() const noexcept { return 0; }
 

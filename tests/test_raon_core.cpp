@@ -380,6 +380,139 @@ bool run_decode_gemv_unit_tests(
     std::cout << "[PASS] Direct NPU vs CPU unified decode GEMV + MLP + lm_head unit parity\n";
     return true;
 }
+
+bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::string& mla_xclbin_path) {
+    raon::FixedThreadPool pool(4);
+    raon::XrtExecutorConfig cfg;
+    cfg.mm_xclbin_path = mm_xclbin_path;
+    cfg.mla_prefill_xclbin_path = mla_xclbin_path;
+    cfg.mla_prefill_min_kv = 1;
+    raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
+    if (!npu_exec.is_mla_prefill_npu_active()) {
+        std::cerr << "FAIL: MLA prefill NPU executor did not activate\n";
+        return false;
+    }
+
+    constexpr size_t kHeads = 32;
+    constexpr size_t kNope = 128;
+    constexpr size_t kPe = 64;
+    constexpr size_t kQHd = kNope + kPe;       // 192
+    constexpr size_t kVDim = 128;
+    constexpr size_t kLatentW = 512 + kPe;     // 576
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(kQHd));
+
+    struct Case {
+        size_t ctx_start;
+        size_t t_tokens;
+    };
+    const Case cases[] = {
+        {0, 128},
+        {0, 200},
+        {37, 150},
+        {0, 512},
+        {0, 1024},
+    };
+
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    for (const auto& c : cases) {
+        const size_t max_kv = c.ctx_start + c.t_tokens;
+        std::vector<raon::bf16_t> q(c.t_tokens * kHeads * kQHd);
+        std::vector<raon::bf16_t> kv_exp(max_kv * kHeads * (kNope + kVDim));
+        std::vector<raon::bf16_t> k_pe(max_kv * kLatentW, 0);
+        std::vector<raon::bf16_t> gate(c.t_tokens * kHeads * kVDim);
+        for (auto& v : q) v = raon::f32_to_bf16_rne(nd(rng));
+        for (auto& v : kv_exp) v = raon::f32_to_bf16_rne(nd(rng));
+        for (size_t s = 0; s < max_kv; ++s) {
+            for (size_t d = 0; d < kPe; ++d) {
+                k_pe[s * kLatentW + 512u + d] = raon::f32_to_bf16_rne(nd(rng));
+            }
+        }
+        for (auto& v : gate) v = raon::f32_to_bf16_rne(nd(rng));
+
+        std::vector<raon::bf16_t> out_cpu(c.t_tokens * kHeads * kVDim, 0);
+        std::vector<raon::bf16_t> out_npu(c.t_tokens * kHeads * kVDim, 0);
+
+        const auto tc0 = std::chrono::steady_clock::now();
+        pool.parallel_for(kHeads, 2, [&](size_t hb, size_t he) {
+            std::vector<float> scores(max_kv);
+            std::vector<float> acc(kVDim);
+            for (size_t h = hb; h < he; ++h) {
+                for (size_t t = 0; t < c.t_tokens; ++t) {
+                    const size_t q_len = c.ctx_start + t + 1;
+                    const raon::bf16_t* qp = q.data() + t * kHeads * kQHd + h * kQHd;
+                    float max_s = -INFINITY;
+                    for (size_t s = 0; s < q_len; ++s) {
+                        const raon::bf16_t* kn = kv_exp.data() + s * kHeads * 256u + h * 256u;
+                        const raon::bf16_t* kp = k_pe.data() + s * kLatentW + 512u;
+                        float dot = 0.0f;
+                        for (size_t d = 0; d < kNope; ++d) {
+                            dot += raon::bf16_to_f32(qp[d]) * raon::bf16_to_f32(kn[d]);
+                        }
+                        for (size_t d = 0; d < kPe; ++d) {
+                            dot += raon::bf16_to_f32(qp[kNope + d]) * raon::bf16_to_f32(kp[d]);
+                        }
+                        const float sv = dot * softmax_scale;
+                        scores[s] = sv;
+                        if (sv > max_s) max_s = sv;
+                    }
+                    double sum_exp = 0.0;
+                    for (size_t s = 0; s < q_len; ++s) {
+                        const float w = std::exp(scores[s] - max_s);
+                        scores[s] = w;
+                        sum_exp += static_cast<double>(w);
+                    }
+                    const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    for (size_t s = 0; s < q_len; ++s) {
+                        const float p = raon::bf16_to_f32(raon::f32_to_bf16_rne(scores[s] * inv_sum));
+                        const raon::bf16_t* vp = kv_exp.data() + s * kHeads * 256u + h * 256u + kNope;
+                        for (size_t d = 0; d < kVDim; ++d) {
+                            acc[d] += p * raon::bf16_to_f32(vp[d]);
+                        }
+                    }
+                    const raon::bf16_t* gh = gate.data() + t * kHeads * kVDim + h * kVDim;
+                    raon::bf16_t* dst = out_cpu.data() + t * kHeads * kVDim + h * kVDim;
+                    for (size_t d = 0; d < kVDim; ++d) {
+                        const raon::bf16_t cb = raon::f32_to_bf16_rne(acc[d]);
+                        const raon::bf16_t gb = raon::f32_to_bf16_rne(raon::sigmoid_f32(raon::bf16_to_f32(gh[d])));
+                        dst[d] = raon::f32_to_bf16_rne(raon::bf16_to_f32(cb) * raon::bf16_to_f32(gb));
+                    }
+                }
+            }
+        });
+        const auto tc1 = std::chrono::steady_clock::now();
+
+        // Warmup + measure NPU execution
+        if (!npu_exec.mla_prefill_attention(
+                q.data(), kv_exp.data(), k_pe.data(), kLatentW,
+                c.ctx_start, c.t_tokens, softmax_scale, out_npu.data(),
+                gate.data(), kHeads * kVDim, 0)) {
+            std::cerr << "FAIL: mla_prefill_attention returned false\n";
+            return false;
+        }
+        const auto tn0 = std::chrono::steady_clock::now();
+        npu_exec.mla_prefill_attention(
+            q.data(), kv_exp.data(), k_pe.data(), kLatentW,
+            c.ctx_start, c.t_tokens, softmax_scale, out_npu.data(),
+            gate.data(), kHeads * kVDim, 0);
+        const auto tn1 = std::chrono::steady_clock::now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+        const double cos = cosine_bf16(out_cpu.data(), out_npu.data(), out_cpu.size());
+        std::cout << "  [NPU MLA ctx=" << c.ctx_start << " T=" << c.t_tokens << "] cos=" << cos
+                  << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+        if (cos < 0.995) {
+            std::cerr << "FAIL: NPU MLA prefill parity cos=" << cos << " < 0.995\n";
+            return false;
+        }
+    }
+
+    std::cout << "[PASS] Direct NPU vs CPU MLA prefill unit parity\n";
+    return true;
+}
 #endif
 
 }  // namespace
@@ -389,7 +522,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--bench]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench]\n";
         return 1;
     }
 
@@ -399,6 +532,7 @@ int main(int argc, char** argv) {
     std::string mm_xclbin_path;
     std::string lm_head_xclbin_path;
     std::string decode_gemv_xclbin_path;
+    std::string mla_prefill_xclbin_path;
     bool run_bench = false;
 
     for (int i = 4; i < argc; ++i) {
@@ -409,6 +543,8 @@ int main(int argc, char** argv) {
             lm_head_xclbin_path = argv[++i];
         } else if (arg == "--decode-gemv" && i + 1 < argc) {
             decode_gemv_xclbin_path = argv[++i];
+        } else if (arg == "--mla-prefill" && i + 1 < argc) {
+            mla_prefill_xclbin_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
         }
@@ -443,6 +579,12 @@ int main(int argc, char** argv) {
                 return 12;
             }
         }
+        if (!mla_prefill_xclbin_path.empty()) {
+            std::cout << "Running direct NPU vs CPU MLA prefill attention tests...\n";
+            if (!run_mla_prefill_unit_test(mm_xclbin_path, mla_prefill_xclbin_path)) {
+                return 13;
+            }
+        }
     }
 #endif
 
@@ -455,6 +597,7 @@ int main(int argc, char** argv) {
         xcfg.mm_xclbin_path = mm_xclbin_path;
         xcfg.lm_head_xclbin_path = lm_head_xclbin_path;
         xcfg.decode_gemv_xclbin_path = decode_gemv_xclbin_path;
+        xcfg.mla_prefill_xclbin_path = mla_prefill_xclbin_path;
         xcfg.npu_min_tokens = 16;
         model.set_linear_executor(
             std::make_unique<raon::XrtNpuLinearExecutor>(model.thread_pool(), xcfg));
@@ -465,9 +608,11 @@ int main(int argc, char** argv) {
     const bool npu_active = model.linear_executor()->is_npu_active();
     const bool lm_head_npu_active = model.linear_executor()->is_lm_head_npu_active();
     const bool decode_gemv_npu_active = model.linear_executor()->is_decode_gemv_npu_active();
+    const bool mla_prefill_npu_active = model.linear_executor()->is_mla_prefill_npu_active();
     std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
               << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false")
-              << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false") << ")\n";
+              << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false")
+              << ", mla_prefill_npu_active=" << (mla_prefill_npu_active ? "true" : "false") << ")\n";
 
     // 1. Prefill full prompt & trace last-token layers
     std::unordered_map<std::string, std::vector<float>> traced;
@@ -646,6 +791,31 @@ int main(int argc, char** argv) {
             }
         }
         model.set_use_unabsorbed_mla(true);
+    } else if (mla_prefill_npu_active) {
+        // 3d. Full-model L=512 NPU Unabsorbed MLA vs Absorbed CPU MLA parity
+        const size_t check_len = 512;
+        std::vector<int32_t> ids(check_len);
+        for (size_t i = 0; i < check_len; ++i) {
+            ids[i] = prompt_ids[i % prompt_ids.size()];
+        }
+        model.clear_context();
+        model.set_use_wy_rda(true);
+        model.set_use_unabsorbed_mla(false);
+        const raon::bf16_t* lg_abs = model.prefill(ids.data(), ids.size());
+        std::vector<raon::bf16_t> abs_copy(lg_abs, lg_abs + V);
+        const int32_t top1_abs = static_cast<int32_t>(argmax_bf16(abs_copy.data(), V));
+
+        model.clear_context();
+        model.set_use_unabsorbed_mla(true);
+        const raon::bf16_t* lg_unabs = model.prefill(ids.data(), ids.size());
+        const int32_t top1_unabs = static_cast<int32_t>(argmax_bf16(lg_unabs, V));
+        const double mla_cos = cosine_bf16(abs_copy.data(), lg_unabs, V);
+        std::cout << "[PASS] Full-model L=512 NPU MLA vs Absorbed CPU MLA: top1="
+                  << top1_unabs << " (absorbed=" << top1_abs << ") cos=" << mla_cos << "\n";
+        if (top1_unabs != top1_abs || mla_cos < 0.995) {
+            std::cerr << "FAIL: Full-model L=512 NPU MLA vs Absorbed parity failed\n";
+            return 6;
+        }
     }
 
     // 3. Prefill N vs Prefill (N-1) + Forward 1 consistency check
@@ -790,6 +960,7 @@ int main(int argc, char** argv) {
         {"npu_active", npu_active},
         {"lm_head_npu_active", lm_head_npu_active},
         {"decode_gemv_npu_active", decode_gemv_npu_active},
+        {"mla_prefill_npu_active", mla_prefill_npu_active},
         {"npu_prefill_dispatches", disp_prefill},
         {"top1_id", top1_pre},
         {"prefill_ms", pre_ms},

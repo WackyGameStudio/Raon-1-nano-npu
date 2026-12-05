@@ -179,5 +179,40 @@ Built natively via WSL2 `Ubuntu-24.04` (`mlir-aie` + Peano `llvm-aie==22.0.0.202
   - `352-tok` Korean prefill (`32 gen tok`): **`prefill_speed_tps = 430.47 tok/s`**, **`decoding_speed_tps = 31.37 tok/s`**.
 
 ### 6.2 Remaining Track 3B Prefill Targets
-1. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`):** Targets the `6.84 s` (`46.6%`) `mla_attn` bottleneck at `L = 4096`.
-2. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`C=16` WY Vector-Decay):** Targets the `3.17 s` (`21.6%`) `rda_core` bottleneck at `L = 4096`.
+1. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`):** Completed in Section 7 below.
+2. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`C=16` WY Vector-Decay):** Targets the `rda_core` bottleneck (`2,080.5 ms` / `29.5%` at `L = 4096`).
+
+---
+
+## 7. Track 3B Milestone 3 Results: Native `raon_mla_prefill.xclbin`
+
+Built natively via WSL2 (`mlir-aie` + Peano + `xclbinutil`) from `kernels/raon_mla_prefill/` into `raon_mla_prefill.xclbin` (`262 KB`, staged at `build/bundle/xclbins/raon_mla_prefill.xclbin`). Implements unabsorbed FlashAttention for Raon-1-nano's exact MLA geometry without `DH=256` padding:
+- **Geometry:** `n_heads = 32` (`MHA 1:1`), `d_qk = 192` (`128` nope + `64` rope), `d_v = 128`, `lq = 16`, `lk = 16`, `lk_mt = 64` (`4` KV sub-blocks per MemTile pass), `lq_ct = 32`, `lq_mt = 64`, 4 independent CUs (`8` CT tiles/CU, `128` Q tokens/round, `8` head groups/dispatch).
+- **Race-Free MemTile & CT Synchronization:** Odd MemTiles maintain separate double buffers and locks for K (`64x192`) and V (`64x128`), streaming strictly ordered `k0 -> v0 -> k1 -> v1` to the 8-BD CT `S2MM ch1` ring (`is_in_ping` and `is_o_ping` remain parity-synchronized via `.data` placement `AIE_PERSIST_ZERO`).
+- **Host Packing & Arbitrary Prefix Contexts:** `XrtNpuLinearExecutor::mla_prefill_attention` (threshold `RAON_MLA_NPU_MIN_KV=256`) pre-scales `Q` by FP32 `softmax_scale = 1 / sqrt(192)` with AVX-512 RNE, aligns `L_begin = (ctx_start / 128) * 128` so arbitrary prefix-cached `ctx_start` and unaligned `T` execute identically without kernel branching, uses partial BO syncs, and applies the CPU sigmoid gate on unpack.
+
+### 7.1 Direct Unit Parity & End-to-End Verification (`raon_core_test.exe --bench`)
+- **Direct NPU vs CPU Reference MLA Parity (`run_mla_prefill_unit_test`):**
+  - `ctx=0, T=128`: **`cos = 0.998968`** (`2.00 ms` NPU vs `10.82 ms` CPU)
+  - `ctx=0, T=200`: **`cos = 0.998607`** (`3.41 ms` NPU vs `23.71 ms` CPU)
+  - `ctx=37, T=150`: **`cos = 0.996731`** (`2.81 ms` NPU vs `20.88 ms` CPU)
+  - `ctx=0, T=512`: **`cos = 0.997336`** (`7.85 ms` NPU vs `165.04 ms` CPU — **21.0x**)
+  - `ctx=0, T=1024`: **`cos = 0.995452`** (`15.65 ms` NPU vs `693.97 ms` CPU — **44.3x**)
+- **Full-Model End-to-End Parity & Benchmarks (`ALL RAON_CORE C++ TESTS PASSED`):**
+  - `L = 512` NPU Unabsorbed MLA vs CPU Absorbed MLA: **`top1 = 626`** exact match, **`cos = 0.999161`**.
+  - Prompt prefill (`28 tok`): **`top1 = 171038 == oracle`**, `checkpoint()/restore()` bit-exact, **312 consecutive NPU launches** PASS.
+  - **Prefill Throughput (`mm_rtm2_glu` + `raon_decode_gemv` + `raon_mla_prefill`):**
+
+| Metric | Milestone 2 (`CPU mla_attn`) | Milestone 3 (`raon_mla_prefill`) | Speedup | Stage Detail (`mla_attn`) |
+|---|---:|---:|---:|---|
+| Prefill `L = 512` | `444.49 tok/s` (`1151.88 ms`) | **`568.12 tok/s`** (`901.21 ms`, peak `631.92 tok/s`) | **1.28x** | `mla_attn = 73.38 ms` |
+| Prefill `L = 2048` | `359.39 tok/s` (`5698.56 ms`) | **`603.65 tok/s`** (`3392.68 ms`) | **1.68x** | `mla_attn = 1774.7 -> 475.19 ms` (**3.74x**) |
+| Prefill `L = 4096` | `279.05 tok/s` (`14678.4 ms`) | **`580.84 tok/s`** (`7051.83 ms`) | **2.08x** | `mla_attn = 6839.2 -> 1397.27 ms` (**4.90x**) |
+| Decode `32tok @ctx=512` | `30.04 tok/s` (`1065.10 ms`) | **`31.75 tok/s`** (`1007.96 ms`) | **1.06x** | 23-tok greedy: **`32.44 tok/s`** |
+
+- **Live `flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --ctx-len 8192`:**
+  - Startup banner: `[raon1-nano-npu] XRT NPU offload active (mm.xclbin: mm_rtm2_glu.xclbin, decode_gemv: raon_decode_gemv.xclbin, mla_prefill: raon_mla_prefill.xclbin)`.
+  - `short_ko` (`26 prompt -> 23 tok`): `prefill_speed_tps = 177.33 tok/s`, **`decoding_speed_tps = 32.87 tok/s`**.
+  - `long_200plus` (`24 prompt -> 256 tok`): `prefill_speed_tps = 210.38 tok/s`, **`decoding_speed_tps = 32.19 tok/s`**.
+  - `long_prefill_600` (`633 prompt -> 26 tok`): **`prefill_speed_tps = 547.47 tok/s`** (TTFT `1.156 s`), **`decoding_speed_tps = 32.35 tok/s`**.
+

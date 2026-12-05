@@ -23,6 +23,13 @@ struct XrtExecutorConfig {
     /// Optional path to unified custom `raon_decode_gemv.xclbin` (`Q4_K` M=1 + fused MLP + `Q8_NPU` `lm_head`).
     std::string decode_gemv_xclbin_path;
 
+    /// Optional path to custom `raon_mla_prefill.xclbin` (`DH_QK=192, DH_V=128` unabsorbed MLA prefill).
+    std::string mla_prefill_xclbin_path;
+
+    /// Minimum total KV length (`ctx_start + t_tokens`) to offload MLA prefill to NPU
+    /// (override at runtime via `RAON_MLA_NPU_MIN_KV`; `0` disables NPU MLA prefill).
+    size_t mla_prefill_min_kv = 256;
+
     /// Minimum `Q4_K` matrix size (bytes) to offload at `M = 1` on `raon_decode_gemv.xclbin`
     /// (override at runtime via `RAON_DECODE_NPU_MIN_MB`).
     size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
@@ -60,11 +67,25 @@ public:
     bool is_npu_active() const noexcept override;
     bool is_lm_head_npu_active() const noexcept override;
     bool is_decode_gemv_npu_active() const noexcept override;
+    bool is_mla_prefill_npu_active() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
     bool supports_fused_decode_mlp() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
     NpuTimingStats npu_timing_stats() const noexcept override;
     void reset_npu_timing() noexcept override;
+
+    bool mla_prefill_attention(
+        const bf16_t* q_tok_major,
+        const bf16_t* kv_exp_tok_major,
+        const bf16_t* k_pe_cache,
+        size_t latent_width,
+        size_t ctx_start,
+        size_t t_tokens,
+        float softmax_scale,
+        bf16_t* out_tok_major,
+        const bf16_t* gate_in = nullptr,
+        size_t gate_row_stride = 0,
+        size_t gate_col_offset = 0) override;
 
     void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;

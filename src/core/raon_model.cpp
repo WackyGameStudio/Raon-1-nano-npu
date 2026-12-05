@@ -1601,6 +1601,21 @@ void RaonModel::run_mla_unabsorbed_batch(
     std::vector<bf16_t> kv_exp(max_kv * kv_exp_dim);
     linear_->linear_q4k(kv_lat_contig.data(), m.kv_b_proj, kv_exp.data(), max_kv);
 
+    if (linear_->mla_prefill_attention(
+            mla_q_batch,
+            kv_exp.data(),
+            cache_base,
+            latent_width,
+            ctx_start,
+            T,
+            softmax_scale,
+            mla_ctx_batch,
+            mla_in_batch,
+            mla_in_dim,
+            g_offset)) {
+        return;
+    }
+
     // 2. Head-parallel 4-query shared-KV unabsorbed causal attention (d_k=192, d_v=128)
     pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
         std::vector<bf16_t> k_h(max_kv * q_hd);
