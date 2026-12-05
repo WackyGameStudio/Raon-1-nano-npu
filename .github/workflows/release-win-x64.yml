@@ -1,0 +1,221 @@
+name: Windows XDNA 2 Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      xclbin_tag:
+        description: "Release tag to reuse prebuilt AIE2p .xclbin kernels from"
+        required: false
+        default: "v2.0.0"
+        type: string
+      version_label:
+        description: "Archive version label for manual dispatch"
+        required: false
+        default: "ci-dev"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FLM_REPO: https://github.com/ROCm/FastFlowLM.git
+  FLM_COMMIT: 0b4bc3ee3d41c0c56a14c72851d7fdbccee9eae0
+  XRT_REPO: https://github.com/Xilinx/XRT.git
+  XRT_COMMIT: 77c7088d804602a53c3eb489b9cb37b709bcd751
+
+jobs:
+  build-windows-npu2:
+    name: Build Windows x64 XDNA 2 Extension
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja and Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install ninja failed" }
+          }
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+            if (Test-Path (Join-Path $cargoBin "cargo.exe")) {
+              $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$cargoBin;$env:PATH"
+            } else {
+              throw "cargo.exe not found on runner"
+            }
+          }
+          cmake --version
+          ninja --version
+          rustc --version
+          cargo --version
+
+      - name: Cache ROCm/FastFlowLM reference tree
+        id: cache-flm
+        uses: actions/cache@v4
+        with:
+          path: refs/FastFlowLM
+          key: flm-ref-${{ env.FLM_COMMIT }}
+
+      - name: Fetch ROCm/FastFlowLM and tokenizers-cpp
+        if: steps.cache-flm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flmDir = "refs/FastFlowLM"
+          if (Test-Path $flmDir) { Remove-Item $flmDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $flmDir | Out-Null
+          git -C $flmDir init --quiet
+          git -C $flmDir remote add origin $env:FLM_REPO
+          git -C $flmDir fetch --quiet --depth 1 origin $env:FLM_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch FastFlowLM commit $env:FLM_COMMIT" }
+          git -C $flmDir -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+          for ($i = 1; $i -le 3; $i++) {
+            git -C $flmDir submodule update --init --recursive --depth 1 third_party/tokenizers-cpp
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "tokenizers-cpp submodule attempt $i failed; retrying..."
+            Start-Sleep -Seconds 10
+          }
+          throw "Failed to initialize third_party/tokenizers-cpp"
+
+      - name: Cache Windows XRT headers and import lib
+        id: cache-xrt
+        uses: actions/cache@v4
+        with:
+          path: refs/xrt_win_deps
+          key: xrt-win-deps-${{ env.XRT_COMMIT }}-${{ env.FLM_COMMIT }}
+
+      - name: Fetch sparse XRT headers and generate xrt_coreutil.lib
+        if: steps.cache-xrt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $xrtDir = "refs/xrt_win_deps/XRT"
+          $libDir = "refs/xrt_win_deps/xrtNPUfromDLL"
+          if (Test-Path "refs/xrt_win_deps") { Remove-Item "refs/xrt_win_deps" -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $xrtDir, $libDir | Out-Null
+
+          git -C $xrtDir init --quiet
+          git -C $xrtDir remote add origin $env:XRT_REPO
+          git -C $xrtDir sparse-checkout set src/runtime_src/core/include
+          git -C $xrtDir fetch --quiet --depth 1 --filter=blob:none origin $env:XRT_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch XRT headers at $env:XRT_COMMIT" }
+          git -C $xrtDir -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+
+          $flmWinDeps = "refs/FastFlowLM/.github/windows-deps"
+          $xrtVersionDst = Join-Path $xrtDir "src/runtime_src/core/include/xrt/detail/version.h"
+          New-Item -ItemType Directory -Force -Path (Split-Path $xrtVersionDst -Parent) | Out-Null
+          Copy-Item -Path (Join-Path $flmWinDeps "xrt_version.h") -Destination $xrtVersionDst -Force
+
+          & lib.exe /nologo /machine:x64 "/def:$(Join-Path $flmWinDeps 'xrt_coreutil.def')" "/out:$(Join-Path $libDir 'xrt_coreutil.lib')"
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed to build xrt_coreutil.lib" }
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-win-${{ hashFiles('refs/FastFlowLM/third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: cargo-win-
+
+      - name: Configure and build Release bundle (RAON_HAS_XRT=1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfgOut = cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -Variable cfgLines
+          $cfgOut
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          if (-not ($cfgLines -join "`n" | Select-String -SimpleMatch "XRT NPU offload enabled")) {
+            throw "Expected XRT NPU offload enabled in CMake output"
+          }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Stage AIE2p .xclbin kernels from release bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ inputs.xclbin_tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.0.0" }
+
+          # If a tag release lacks an asset yet, fall back to the latest published release.
+          $hasTag = $false
+          try {
+            gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
+            if ($LASTEXITCODE -eq 0) { $hasTag = $true }
+          } catch {}
+          if (-not $hasTag) {
+            $tag = gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q ".[0].tagName"
+            if ([string]::IsNullOrWhiteSpace($tag)) {
+              throw "No existing GitHub Release found to extract prebuilt xclbins from"
+            }
+          }
+
+          Write-Host "Downloading xclbins from release $tag"
+          $dlDir = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP "xclbin_dl")
+          gh release download $tag --repo "${{ github.repository }}" --pattern "raon1-nano-npu-*-win-x64-npu2.zip" --dir $dlDir.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download release archive for $tag" }
+
+          $zipFile = Get-ChildItem $dlDir.FullName -Filter "*.zip" | Select-Object -First 1
+          $extractDir = Join-Path $dlDir.FullName "extracted"
+          Expand-Archive -Path $zipFile.FullName -DestinationPath $extractDir -Force
+          $dstXclbinDir = "build/bundle/xclbins"
+          New-Item -ItemType Directory -Force -Path $dstXclbinDir | Out-Null
+          Copy-Item -Path (Join-Path $extractDir "xclbins\*.xclbin") -Destination $dstXclbinDir -Force
+          Get-ChildItem $dstXclbinDir | Select-Object Name, Length
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $ver = "${{ github.ref_name }}"
+          } else {
+            $ver = "${{ inputs.version_label }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "ci-dev" }
+          }
+          .\scripts\package_release.ps1 -Version $ver
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raon1-nano-npu-win-x64-npu2
+          path: artifacts/releases/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on v* tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $assets = @(Get-ChildItem "artifacts/releases" -File | ForEach-Object { $_.FullName })
+          $exists = $false
+          try {
+            gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag @assets --repo "${{ github.repository }}" --clobber
+          } else {
+            gh release create $tag @assets --repo "${{ github.repository }}" --title "$tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release for $tag" }

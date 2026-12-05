@@ -122,8 +122,14 @@ Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경
   - `refs/xrt_win_deps` (XRT 헤더 및 `xrt_coreutil.lib`)
 - **(선택) 커스텀 `.xclbin` 빌드 환경:** WSL2 `Ubuntu-24.04` + `mlir-aie` (`amd/IRON`) + Peano (`llvm-aie`)
 
-### 2. 모델 양자화 및 정합성 검증
+### 2. 모델 양자화 및 정합성 검증 (또는 HuggingFace `flm pull`)
 원본 HuggingFace 모델을 `Q4NX` 포맷으로 변환합니다.
+
+> **HuggingFace 원격 `flm pull` 배포:** 변환된 `Raon-1-nano-NPU2` 가중치를 본인 HuggingFace 저장소에 올리고 `catalog.json`의 `url`/`file_url`을 연결하면 사용자 PC에서 `flm --model-extension .\extension.json pull raon1-nano:3.1b`만으로 자동 다운로드됩니다.
+> ```powershell
+> # Write 권한 HuggingFace 토큰으로 로그인 후 업로드 + catalog.json 자동 갱신
+> python scripts\publish_hf_model.py --repo-id <HF_ORG>/Raon-1-nano-NPU2 --update-catalog
+> ```
 
 ```powershell
 # 1) Q4NX 변환 (예: artifacts\Raon-1-nano-NPU2 생성)
@@ -196,6 +202,8 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 
 ```text
 Raon-1-nano-npu/
+├── .github/workflows/
+│   └── release-win-x64.yml                # v* 태그 푸시 시 Windows 번들 자동 빌드·릴리즈 CI
 ├── CMakeLists.txt
 ├── README.md
 ├── LICENSE

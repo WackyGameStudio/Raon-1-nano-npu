@@ -98,6 +98,12 @@ endif()
 # 3. FastFlowLM C ABI v1 model extension (optional if SDK package is present)
 # ---------------------------------------------------------------------------
 find_package(FastFlowLMModelExtension CONFIG QUIET)
+if(NOT FastFlowLMModelExtension_FOUND AND EXISTS "${FLM_REF_DIR}/src/cmake/FastFlowLMModelExtension.cmake")
+    include("${FLM_REF_DIR}/src/cmake/FastFlowLMModelExtension.cmake")
+    flm_add_model_extension_interface(flm_model_extension_ref)
+    add_library(FastFlowLM::ModelExtension ALIAS flm_model_extension_ref)
+    set(FastFlowLMModelExtension_FOUND TRUE)
+endif()
 if(FastFlowLMModelExtension_FOUND AND EXISTS "${FLM_TOKENIZERS_CPP_DIR}/CMakeLists.txt")
     if(WIN32)
         set(TOKENIZERS_CPP_RUST_FLAGS "-C target-feature=+crt-static"
