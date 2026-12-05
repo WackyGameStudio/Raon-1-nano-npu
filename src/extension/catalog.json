@@ -4,7 +4,7 @@
     "raon1-nano": {
       "3.1b": {
         "name": "Raon-1-nano-NPU2",
-        "url": "https://huggingface.co/KRAFTON/Raon-1-nano",
+        "url": "https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2",
         "flm_min_version": "1.0.14",
         "files": [
           "config.json",
@@ -27,7 +27,10 @@
           "format": "NPU2",
           "think": true,
           "parameter_size": "3.1B"
-        }
+        },
+        "file_url": "https://huggingface.co/api/models/WackyGameStudio/Raon-1-nano-NPU2/tree/main",
+        "size": 3384194511,
+        "footprint": 3.65
       }
     }
   }

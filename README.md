@@ -104,14 +104,17 @@
 
 ## 빠른 시작 (빌드 및 실행 가이드)
 
-### 0. 사전 빌드 릴리즈로 바로 실행 (컴파일 불필요)
-Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드 없이 GitHub Releases 번들로 바로 실행할 수 있습니다.
+### 0. 사전 빌드 릴리즈로 바로 실행 (컴파일 · 가중치 변환 불필요)
+Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드나 가중치 변환 없이 바로 실행할 수 있습니다.
 
-1. GitHub Releases에서 **`raon1-nano-npu-v2.0.0-win-x64-npu2.zip`** 다운로드 후 압축 해제
-2. [KRAFTON/Raon-1-nano](https://huggingface.co/KRAFTON/Raon-1-nano) 모델을 아래 변환 스크립트(`convert_q4nx.py`)로 `<FLM_HOME>\models\Raon-1-nano-NPU2`에 준비 (`model.q4nx`, `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`)
-3. 압축 해제한 폴더에서 런처 실행:
+1. GitHub Releases에서 **`raon1-nano-npu-v2.0.1-win-x64-npu2.zip`** 다운로드 후 압축 해제
+2. 압축 해제한 폴더에서 [WackyGameStudio/Raon-1-nano-NPU2](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) 양자화 모델 다운로드 및 실행:
    ```powershell
-   .\run_server.ps1 -GameMode -ModelHome <FLM_HOME> -CtxLen 65536
+   # 1) Q4NX 모델 자동 다운로드 (최초 1회, 약 3.15 GiB)
+   flm.exe --model-extension .\extension.json pull raon1-nano:3.1b
+
+   # 2) OpenAI 호환 서버 실행 (-GameMode: 게임 병행 E-코어 격리 모드)
+   .\run_server.ps1 -GameMode -CtxLen 65536
    ```
 
 ### 1. 소스 빌드 사전 준비
