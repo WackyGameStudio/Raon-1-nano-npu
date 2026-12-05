@@ -68,6 +68,7 @@ public:
     bool is_lm_head_npu_active() const noexcept override;
     bool is_decode_gemv_npu_active() const noexcept override;
     bool is_mla_prefill_npu_active() const noexcept override;
+    size_t max_mla_kv_window() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
     bool supports_fused_decode_mlp() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
@@ -86,6 +87,21 @@ public:
         const bf16_t* gate_in = nullptr,
         size_t gate_row_stride = 0,
         size_t gate_col_offset = 0) override;
+
+    bool mla_prefill_window(
+        const bf16_t* q_tok_major,
+        const bf16_t* kv_exp_win,
+        const bf16_t* k_pe_win,
+        size_t latent_width,
+        size_t ctx_start,
+        size_t t_tokens,
+        size_t win_start,
+        size_t win_len,
+        float softmax_scale,
+        bool reuse_packed_q,
+        float* y_acc_tok_major,
+        float* m_acc_tok_major,
+        float* l_acc_tok_major) override;
 
     void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;

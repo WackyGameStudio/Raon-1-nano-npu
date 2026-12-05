@@ -48,11 +48,10 @@ inline void apply_causal_mask_and_get_max(
         int current_idx = pointer_block_inner_k_current + 15 - i;
         aie::mask<lk> mask_r = aie::le(current_idx, r_vec);
         aie::vector<bf16, lk> in_vec = aie::load_v<lk>(pS);
-        aie::vector<bf16, lk> s_vec = aie::select(bf16(-0x1.FEp127f), in_vec, mask_r);
+        aie::vector<bf16, lk> s_vec = aie::select(bf16(-1.0e10f), in_vec, mask_r);
 
         aie::vector<bf16, lk> m_vec = aie::load_v<lk>(m);
-        aie::mask<lk> mask_m = aie::gt(s_vec, m_vec);
-        aie::vector<bf16, lk> m_vec_new = aie::select(m_vec, s_vec, mask_m);
+        aie::vector<bf16, lk> m_vec_new = aie::max(m_vec, s_vec);
         aie::store_v(pS, s_vec);
         aie::store_v(m, m_vec_new);
         pS += lk;
@@ -62,7 +61,13 @@ inline void apply_causal_mask_and_get_max(
 
 inline void calculate_c(float* c, bf16* prev_m_local, bf16* new_m_local) {
     for (int i = 0; i < lq; i++) {
-        bf16 inner_correct = aie::sub(*(prev_m_local + i), *(new_m_local + i));
+        const bf16 pm = *(prev_m_local + i);
+        const bf16 nm = *(new_m_local + i);
+        if (pm == nm) {
+            *(c + i) = 1.0f;
+            continue;
+        }
+        bf16 inner_correct = aie::sub(pm, nm);
         inner_correct = aie::mul(inner_correct, exp_scale);
         aie::vector<bf16, lk> correct_vec = aie::broadcast<bf16, lk>(inner_correct);
         aie::accum<accfloat, lk> correct_acc;
@@ -162,8 +167,59 @@ inline void calculate_y(float* y, float* c) {
     }
 }
 
+inline aie::block_vector<bfp16ebs8, 64> to_bfp16_tile(aie::vector<bf16, 64> v) {
+    aie::accum<accfloat, 64> acc;
+    acc.from_vector(v);
+    return acc.template to_vector<bfp16ebs8>();
+}
+
 template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
 void _attn_fv(T_out* __restrict pY, T_in* __restrict pS, T_in* __restrict pV) {
+#if !defined(__chess__)
+    using MMULB = aie::mmul<8, 8, 8, bfp16ebs8, bfp16ebs8, accauto>;
+    const aie::block_vector<bfp16ebs8, 64> Sb0 = to_bfp16_tile(aie::load_v<64>(pS));
+    const aie::block_vector<bfp16ebs8, 64> Sb1 = to_bfp16_tile(aie::load_v<64>(pS + 64));
+    const aie::block_vector<bfp16ebs8, 64> Sb2 = to_bfp16_tile(aie::load_v<64>(pS + 128));
+    const aie::block_vector<bfp16ebs8, 64> Sb3 = to_bfp16_tile(aie::load_v<64>(pS + 192));
+
+    T_out* __restrict pYb1 = pY;
+    T_out* __restrict pYb2 = pY + colB * MMULB::size_C;
+
+    for (unsigned j = 0; j < colB; j += 2) {
+        T_in* __restrict pV1 = pV + j * MMULB::size_B * colA;
+        T_in* __restrict pV2 = pV + (j + 1) * MMULB::size_B * colA;
+
+        const auto V0a = to_bfp16_tile(aie::transpose(aie::load_v<64>(pV1), 8, 8));
+        const auto V0b = to_bfp16_tile(aie::transpose(aie::load_v<64>(pV1 + MMULB::size_B), 8, 8));
+        const auto V1a = to_bfp16_tile(aie::transpose(aie::load_v<64>(pV2), 8, 8));
+        const auto V1b = to_bfp16_tile(aie::transpose(aie::load_v<64>(pV2 + MMULB::size_B), 8, 8));
+
+        MMULB Y00(aie::load_v<MMULB::size_C>(pYb1));
+        MMULB Y01(aie::load_v<MMULB::size_C>(pYb1 + MMULB::size_C));
+        MMULB Y10(aie::load_v<MMULB::size_C>(pYb2));
+        MMULB Y11(aie::load_v<MMULB::size_C>(pYb2 + MMULB::size_C));
+
+        Y00.mac(Sb0, aie::op_transpose(V0a));
+        Y01.mac(Sb0, aie::op_transpose(V1a));
+        Y10.mac(Sb2, aie::op_transpose(V0a));
+        Y11.mac(Sb2, aie::op_transpose(V1a));
+
+        Y00.mac(Sb1, aie::op_transpose(V0b));
+        Y01.mac(Sb1, aie::op_transpose(V1b));
+        Y10.mac(Sb3, aie::op_transpose(V0b));
+        Y11.mac(Sb3, aie::op_transpose(V1b));
+
+        aie::store_v(pYb1, Y00.template to_vector<T_out>());
+        pYb1 += MMULB::size_C;
+        aie::store_v(pYb1, Y01.template to_vector<T_out>());
+        pYb1 += MMULB::size_C;
+        aie::store_v(pYb2, Y10.template to_vector<T_out>());
+        pYb2 += MMULB::size_C;
+        aie::store_v(pYb2, Y11.template to_vector<T_out>());
+        pYb2 += MMULB::size_C;
+    }
+    return;
+#endif
     using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
 
     aie::vector<T_in, 64> S0 = aie::load_v<64>(pS);
@@ -266,37 +322,28 @@ void _attn_qk(T_out* __restrict pS, T_in* __restrict pQ, T_in* __restrict pK) {
                 C11.mac(Q1, K1);
             }
 #else
-            // Two-pass K loop under Peano to keep register pressure below spill threshold.
-            aie::vector<T_out, MMUL::size_C> zc = aie::zeros<T_out, MMUL::size_C>();
-            MMUL C00(zc); MMUL C01(zc); MMUL C10(zc); MMUL C11(zc);
-            {
-                const T_in* __restrict qa = pQ1;
-                const T_in* __restrict qb = pQ2;
-                const T_in* __restrict ka = pK1;
-                for (unsigned i = 0; i < colA; ++i) {
-                    aie::vector<T_in, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(qa); qa += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_A> A1 = aie::load_v<MMUL::size_A>(qb); qb += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_B> B0 = aie::transpose(aie::load_v<MMUL::size_B>(ka), 8, 8); ka += MMUL::size_B * colB;
-                    C00.mac(A0, B0);
-                    C10.mac(A1, B0);
-                }
+            using MMULB = aie::mmul<8, 8, 8, bfp16ebs8, bfp16ebs8, accauto>;
+            aie::vector<T_out, MMULB::size_C> zc = aie::zeros<T_out, MMULB::size_C>();
+            MMULB C00(zc); MMULB C01(zc); MMULB C10(zc); MMULB C11(zc);
+            for (unsigned i = 0; i < colA; ++i) {
+                const auto A0 = to_bfp16_tile(aie::load_v<64>(pQ1 + i * MMULB::size_A));
+                const auto A1 = to_bfp16_tile(aie::load_v<64>(pQ2 + i * MMULB::size_A));
+                const auto B0 = to_bfp16_tile(aie::load_v<64>(pK1 + i * MMULB::size_B * colB));
+                const auto B1 = to_bfp16_tile(aie::load_v<64>(pK2 + i * MMULB::size_B * colB));
+                C00.mac(A0, aie::op_transpose(B0));
+                C01.mac(A0, aie::op_transpose(B1));
+                C10.mac(A1, aie::op_transpose(B0));
+                C11.mac(A1, aie::op_transpose(B1));
             }
-            {
-                const T_in* __restrict qa = pQ1;
-                const T_in* __restrict qb = pQ2;
-                const T_in* __restrict kb = pK2;
-                for (unsigned i = 0; i < colA; ++i) {
-                    aie::vector<T_in, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(qa); qa += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_A> A1 = aie::load_v<MMUL::size_A>(qb); qb += MMUL::size_A;
-                    aie::vector<T_in, MMUL::size_B> B1 = aie::transpose(aie::load_v<MMUL::size_B>(kb), 8, 8); kb += MMUL::size_B * colB;
-                    C01.mac(A0, B1);
-                    C11.mac(A1, B1);
-                }
-            }
-#endif
             // Host pre-scales Q by softmax_scale (1/sqrt(192)), so store Q*K^T directly.
             auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
             auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
+#endif
+#if defined(__chess__)
+            // Host pre-scales Q by softmax_scale (1/sqrt(192)), so store Q*K^T directly.
+            auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
+            auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
+#endif
 
             aie::store_v(pS1, mout0.first);
             pS1 += MMUL::size_C;

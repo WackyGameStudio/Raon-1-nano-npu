@@ -143,6 +143,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
     lq = mctx.lq
     d_qk = mctx.d_qk
     d_v = mctx.d_v
+    d_v_out = mctx.d_v_out
 
     q_buffer_0 = aie.buffer(tile=mt, datatype=q_mem_ty, name=f"q_0_{mt_row}_{mt_col}")
     q_buffer_1 = aie.buffer(tile=mt, datatype=q_mem_ty, name=f"q_1_{mt_row}_{mt_col}")
@@ -162,7 +163,7 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
     o_cons_lock = aie.lock(mt, lock_id=11, init=0)
 
     q_dims = [(lq_ct // 8, 8 * d_qk), (d_qk // 8, 8), (8, d_qk), (8, 1)]
-    o_dims = [(lq // 8, 8 * d_v), (d_v // 8, 8), (8, d_v), (8, 1)]
+    o_dims = [(lq // 8, 8 * d_v_out), (d_v_out // 8, 8), (8, d_v_out), (8, 1)]
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
@@ -262,13 +263,13 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
 
         with block[19]:
             lock_acquire(o_prod_lock_0, 1)
-            aie.dma_bd(o_buffer_0, offset=0, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=0, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_1, 1)
             aie.next_bd(block[20])
 
         with block[20]:
             lock_acquire(o_prod_lock_0, 1)
-            aie.dma_bd(o_buffer_1, offset=0, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=0, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_1, 1)
             aie.next_bd(block[19])
 
@@ -277,13 +278,13 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
 
         with block[22]:
             lock_acquire(o_prod_lock_1, 1)
-            aie.dma_bd(o_buffer_0, offset=lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_2, 1)
             aie.next_bd(block[23])
 
         with block[23]:
             lock_acquire(o_prod_lock_1, 1)
-            aie.dma_bd(o_buffer_1, offset=lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_2, 1)
             aie.next_bd(block[22])
 
@@ -292,13 +293,13 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
 
         with block[25]:
             lock_acquire(o_prod_lock_2, 1)
-            aie.dma_bd(o_buffer_0, offset=2 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=2 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_3, 1)
             aie.next_bd(block[26])
 
         with block[26]:
             lock_acquire(o_prod_lock_2, 1)
-            aie.dma_bd(o_buffer_1, offset=2 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=2 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_3, 1)
             aie.next_bd(block[25])
 
@@ -307,13 +308,13 @@ def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
 
         with block[28]:
             lock_acquire(o_prod_lock_3, 1)
-            aie.dma_bd(o_buffer_0, offset=3 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=3 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_cons_lock, 1)
             aie.next_bd(block[29])
 
         with block[29]:
             lock_acquire(o_prod_lock_3, 1)
-            aie.dma_bd(o_buffer_1, offset=3 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=3 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_cons_lock, 1)
             aie.next_bd(block[28])
 
@@ -350,6 +351,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     lq = mctx.lq
     d_qk = mctx.d_qk
     d_v = mctx.d_v
+    d_v_out = mctx.d_v_out
 
     k_buffer_0 = aie.buffer(tile=mt, datatype=k_mem_ty, name=f"k_0_{mt_row}_{mt_col}")
     k_buffer_1 = aie.buffer(tile=mt, datatype=k_mem_ty, name=f"k_1_{mt_row}_{mt_col}")
@@ -374,7 +376,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     v_s2mm_dims = [(lk_mt // lk, lk * d_v), (lk, 8), (d_v // 8, lk * 8), (8, 1)]
     k_mm2s_dims = [(lk_mt // lk, lk * d_qk), (lk, d_qk), (d_qk, 1)]
     v_mm2s_dims = [(lk_mt // lk, lk * d_v), (lk, d_v), (d_v, 1)]
-    o_dims = [(lq // 8, 8 * d_v), (d_v // 8, 8), (8, d_v), (8, 1)]
+    o_dims = [(lq // 8, 8 * d_v_out), (d_v_out // 8, 8), (8, d_v_out), (8, 1)]
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
@@ -443,13 +445,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
         with block[12]:
             lock_acquire(o_prod_lock_0, 1)
-            aie.dma_bd(o_buffer_0, offset=0, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=0, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_1, 1)
             aie.next_bd(block[13])
 
         with block[13]:
             lock_acquire(o_prod_lock_0, 1)
-            aie.dma_bd(o_buffer_1, offset=0, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=0, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_1, 1)
             aie.next_bd(block[12])
 
@@ -458,13 +460,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
         with block[15]:
             lock_acquire(o_prod_lock_1, 1)
-            aie.dma_bd(o_buffer_0, offset=lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_2, 1)
             aie.next_bd(block[16])
 
         with block[16]:
             lock_acquire(o_prod_lock_1, 1)
-            aie.dma_bd(o_buffer_1, offset=lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_2, 1)
             aie.next_bd(block[15])
 
@@ -473,13 +475,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
         with block[18]:
             lock_acquire(o_prod_lock_2, 1)
-            aie.dma_bd(o_buffer_0, offset=2 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=2 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_3, 1)
             aie.next_bd(block[19])
 
         with block[19]:
             lock_acquire(o_prod_lock_2, 1)
-            aie.dma_bd(o_buffer_1, offset=2 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=2 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_prod_lock_3, 1)
             aie.next_bd(block[18])
 
@@ -488,13 +490,13 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
         with block[21]:
             lock_acquire(o_prod_lock_3, 1)
-            aie.dma_bd(o_buffer_0, offset=3 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_0, offset=3 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_cons_lock, 1)
             aie.next_bd(block[22])
 
         with block[22]:
             lock_acquire(o_prod_lock_3, 1)
-            aie.dma_bd(o_buffer_1, offset=3 * lq * d_v, len=lq * d_v, dimensions=o_dims)
+            aie.dma_bd(o_buffer_1, offset=3 * lq * d_v_out, len=lq * d_v_out, dimensions=o_dims)
             lock_release(o_cons_lock, 1)
             aie.next_bd(block[21])
 

@@ -53,6 +53,9 @@ public:
     /// True if custom NPU MLA prefill attention kernel is active.
     virtual bool is_mla_prefill_npu_active() const noexcept { return false; }
 
+    /// Maximum KV window supported by a single NPU MLA prefill dispatch (aligned to 128).
+    virtual size_t max_mla_kv_window() const noexcept { return 4096; }
+
     /// Unabsorbed causal MHA/MLA prefill attention on NPU (`n_heads=32, d_qk=192, d_v=128`).
     /// Returns true if executed on NPU, false to fall back to CPU AVX-512.
     virtual bool mla_prefill_attention(
@@ -67,6 +70,26 @@ public:
         const bf16_t* /*gate_in*/ = nullptr,
         size_t /*gate_row_stride*/ = 0,
         size_t /*gate_col_offset*/ = 0) {
+        return false;
+    }
+
+    /// Split-KV windowed unabsorbed MLA prefill on NPU, accumulating FP32 unnormalized
+    /// `(y_acc, m_acc, l_acc)` over `[win_start, win_start + win_len)` (`win_start % 128 == 0`).
+    /// Returns true if executed on NPU, false to fall back to CPU AVX-512.
+    virtual bool mla_prefill_window(
+        const bf16_t* /*q_tok_major*/,
+        const bf16_t* /*kv_exp_win*/,
+        const bf16_t* /*k_pe_win*/,
+        size_t /*latent_width*/,
+        size_t /*ctx_start*/,
+        size_t /*t_tokens*/,
+        size_t /*win_start*/,
+        size_t /*win_len*/,
+        float /*softmax_scale*/,
+        bool /*reuse_packed_q*/,
+        float* /*y_acc_tok_major*/,
+        float* /*m_acc_tok_major*/,
+        float* /*l_acc_tok_major*/) {
         return false;
     }
 

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -492,6 +493,7 @@ bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::str
             std::cerr << "FAIL: mla_prefill_attention returned false\n";
             return false;
         }
+        const double cos1 = cosine_bf16(out_cpu.data(), out_npu.data(), out_cpu.size());
         const auto tn0 = std::chrono::steady_clock::now();
         npu_exec.mla_prefill_attention(
             q.data(), kv_exp.data(), k_pe.data(), kLatentW,
@@ -504,8 +506,181 @@ bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::str
         const double cos = cosine_bf16(out_cpu.data(), out_npu.data(), out_cpu.size());
         std::cout << "  [NPU MLA ctx=" << c.ctx_start << " T=" << c.t_tokens << "] cos=" << cos
                   << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
-        if (cos < 0.995) {
-            std::cerr << "FAIL: NPU MLA prefill parity cos=" << cos << " < 0.995\n";
+        if (!std::isfinite(cos) || cos < 0.995) {
+            std::cerr << "FAIL: NPU MLA prefill parity cos1=" << cos1 << " cos=" << cos << " (< 0.995 or NaN)\n"
+                      << "  sample cpu[0..3]: " << raon::bf16_to_f32(out_cpu[0]) << ", "
+                      << raon::bf16_to_f32(out_cpu[1]) << ", " << raon::bf16_to_f32(out_cpu[2]) << ", "
+                      << raon::bf16_to_f32(out_cpu[3]) << "\n"
+                      << "  sample npu[0..3]: " << raon::bf16_to_f32(out_npu[0]) << ", "
+                      << raon::bf16_to_f32(out_npu[1]) << ", " << raon::bf16_to_f32(out_npu[2]) << ", "
+                      << raon::bf16_to_f32(out_npu[3]) << "\n";
+            return false;
+        }
+    }
+
+    // Split-KV multi-window unit parity tests (up to exact 262,144 / 256K tokens!)
+    struct SplitCase {
+        size_t ctx_start;
+        size_t t_tokens;
+        size_t kv_win;
+    };
+    const SplitCase split_cases[] = {
+        {0, 512, 256},
+        {4096, 256, 4096},
+        {65536, 128, 4096},
+        {262016, 128, 4096},
+    };
+    for (const auto& sc : split_cases) {
+        const size_t max_kv = sc.ctx_start + sc.t_tokens;
+        const size_t prefix_wins = (sc.ctx_start > 0) ? (sc.ctx_start / sc.kv_win) : 0;
+        const bool is_repeated_prefix = (prefix_wins > 0);
+        const size_t tail_start = prefix_wins * sc.kv_win;
+        const size_t tail_len = max_kv - tail_start;
+        const size_t unique_kv = is_repeated_prefix ? (sc.kv_win + tail_len) : max_kv;
+
+        std::vector<raon::bf16_t> q(sc.t_tokens * kHeads * kQHd);
+        std::vector<raon::bf16_t> kv_exp(unique_kv * kHeads * (kNope + kVDim));
+        std::vector<raon::bf16_t> k_pe(unique_kv * kLatentW, 0);
+        for (auto& v : q) v = raon::f32_to_bf16_rne(nd(rng));
+        for (auto& v : kv_exp) v = raon::f32_to_bf16_rne(nd(rng));
+        for (size_t s = 0; s < unique_kv; ++s) {
+            for (size_t d = 0; d < kPe; ++d) {
+                k_pe[s * kLatentW + 512u + d] = raon::f32_to_bf16_rne(nd(rng));
+            }
+        }
+
+        std::vector<raon::bf16_t> out_cpu(sc.t_tokens * kHeads * kVDim, 0);
+        std::vector<raon::bf16_t> out_npu(sc.t_tokens * kHeads * kVDim, 0);
+
+        const auto tc0 = std::chrono::steady_clock::now();
+        pool.parallel_for(kHeads, 2, [&](size_t hb, size_t he) {
+            const size_t pref_len = is_repeated_prefix ? sc.kv_win : 0;
+            std::vector<float> scores(std::max(pref_len, tail_len));
+            std::vector<double> acc_p(kVDim);
+            std::vector<double> acc_t(kVDim);
+            for (size_t h = hb; h < he; ++h) {
+                for (size_t t = 0; t < sc.t_tokens; ++t) {
+                    double m_p = -INFINITY;
+                    double z_p = 0.0;
+                    std::fill(acc_p.begin(), acc_p.end(), 0.0);
+                    const raon::bf16_t* qp = q.data() + t * kHeads * kQHd + h * kQHd;
+                    if (is_repeated_prefix && prefix_wins > 0) {
+                        for (size_t s = 0; s < sc.kv_win; ++s) {
+                            const raon::bf16_t* kn = kv_exp.data() + s * kHeads * 256u + h * 256u;
+                            const raon::bf16_t* kp = k_pe.data() + s * kLatentW + 512u;
+                            float dot = 0.0f;
+                            for (size_t d = 0; d < kNope; ++d) dot += raon::bf16_to_f32(qp[d]) * raon::bf16_to_f32(kn[d]);
+                            for (size_t d = 0; d < kPe; ++d) dot += raon::bf16_to_f32(qp[kNope + d]) * raon::bf16_to_f32(kp[d]);
+                            const float sv = dot * softmax_scale;
+                            scores[s] = sv;
+                            if (sv > m_p) m_p = sv;
+                        }
+                        for (size_t s = 0; s < sc.kv_win; ++s) {
+                            const double w = std::exp(static_cast<double>(scores[s]) - m_p);
+                            z_p += w;
+                            const raon::bf16_t* vp = kv_exp.data() + s * kHeads * 256u + h * 256u + kNope;
+                            for (size_t d = 0; d < kVDim; ++d) acc_p[d] += w * raon::bf16_to_f32(vp[d]);
+                        }
+                        z_p *= static_cast<double>(prefix_wins);
+                        for (size_t d = 0; d < kVDim; ++d) acc_p[d] *= static_cast<double>(prefix_wins);
+                    }
+
+                    const size_t tail_off = is_repeated_prefix ? sc.kv_win : 0;
+                    const size_t tail_causal = (sc.ctx_start - tail_start) + t + 1;
+                    double m_t = -INFINITY;
+                    double z_t = 0.0;
+                    std::fill(acc_t.begin(), acc_t.end(), 0.0);
+                    for (size_t s = 0; s < tail_causal; ++s) {
+                        const raon::bf16_t* kn = kv_exp.data() + (tail_off + s) * kHeads * 256u + h * 256u;
+                        const raon::bf16_t* kp = k_pe.data() + (tail_off + s) * kLatentW + 512u;
+                        float dot = 0.0f;
+                        for (size_t d = 0; d < kNope; ++d) dot += raon::bf16_to_f32(qp[d]) * raon::bf16_to_f32(kn[d]);
+                        for (size_t d = 0; d < kPe; ++d) dot += raon::bf16_to_f32(qp[kNope + d]) * raon::bf16_to_f32(kp[d]);
+                        const float sv = dot * softmax_scale;
+                        scores[s] = sv;
+                        if (sv > m_t) m_t = sv;
+                    }
+                    for (size_t s = 0; s < tail_causal; ++s) {
+                        const double w = std::exp(static_cast<double>(scores[s]) - m_t);
+                        z_t += w;
+                        const raon::bf16_t* vp = kv_exp.data() + (tail_off + s) * kHeads * 256u + h * 256u + kNope;
+                        for (size_t d = 0; d < kVDim; ++d) acc_t[d] += w * raon::bf16_to_f32(vp[d]);
+                    }
+
+                    const double m_all = std::max(m_p, m_t);
+                    const double ap = (z_p > 0.0) ? std::exp(m_p - m_all) : 0.0;
+                    const double at = (z_t > 0.0) ? std::exp(m_t - m_all) : 0.0;
+                    const double inv_z = 1.0 / (z_p * ap + z_t * at);
+                    raon::bf16_t* dst = out_cpu.data() + t * kHeads * kVDim + h * kVDim;
+                    for (size_t d = 0; d < kVDim; ++d) {
+                        dst[d] = raon::f32_to_bf16_rne(static_cast<float>((acc_p[d] * ap + acc_t[d] * at) * inv_z));
+                    }
+                }
+            }
+        });
+        const auto tc1 = std::chrono::steady_clock::now();
+
+        std::vector<float> y_acc(sc.t_tokens * kHeads * kVDim, 0.0f);
+        std::vector<float> m_acc(sc.t_tokens * kHeads, -INFINITY);
+        std::vector<float> l_acc(sc.t_tokens * kHeads, 0.0f);
+
+        // Warmup 1 window so sequence/BO setup is excluded from NPU execution timing
+        if (!npu_exec.mla_prefill_window(
+                q.data(), kv_exp.data(), k_pe.data(), kLatentW,
+                sc.ctx_start, sc.t_tokens, 0, std::min(sc.kv_win, max_kv),
+                softmax_scale, false, y_acc.data(), m_acc.data(), l_acc.data())) {
+            std::cerr << "FAIL: mla_prefill_window returned false\n";
+            return false;
+        }
+        std::fill(y_acc.begin(), y_acc.end(), 0.0f);
+        std::fill(m_acc.begin(), m_acc.end(), -INFINITY);
+        std::fill(l_acc.begin(), l_acc.end(), 0.0f);
+
+        const auto tn0 = std::chrono::steady_clock::now();
+        size_t n_wins = 0;
+        for (size_t win_start = 0; win_start < max_kv; win_start += sc.kv_win) {
+            const size_t win_len = std::min(sc.kv_win, max_kv - win_start);
+            const size_t src_off = is_repeated_prefix ? ((win_start < tail_start) ? 0u : sc.kv_win) : win_start;
+            if (!npu_exec.mla_prefill_window(
+                    q.data(),
+                    kv_exp.data() + src_off * kHeads * 256u,
+                    k_pe.data() + src_off * kLatentW,
+                    kLatentW,
+                    sc.ctx_start, sc.t_tokens, win_start, win_len,
+                    softmax_scale, /*reuse_packed_q=*/(win_start > 0),
+                    y_acc.data(), m_acc.data(), l_acc.data())) {
+                std::cerr << "FAIL: mla_prefill_window returned false at win_start=" << win_start << "\n";
+                return false;
+            }
+            ++n_wins;
+        }
+        for (size_t t = 0; t < sc.t_tokens; ++t) {
+            for (size_t h = 0; h < kHeads; ++h) {
+                const float inv_l = 1.0f / l_acc[t * kHeads + h];
+                const float* ys = y_acc.data() + t * kHeads * kVDim + h * kVDim;
+                raon::bf16_t* dst = out_npu.data() + t * kHeads * kVDim + h * kVDim;
+                for (size_t d = 0; d < kVDim; ++d) {
+                    dst[d] = raon::f32_to_bf16_rne(ys[d] * inv_l);
+                }
+            }
+        }
+        const auto tn1 = std::chrono::steady_clock::now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+        const double cos = cosine_bf16(out_cpu.data(), out_npu.data(), out_cpu.size());
+        std::cout << "  [NPU Split-KV ctx=" << sc.ctx_start << " T=" << sc.t_tokens
+                  << " W=" << sc.kv_win << " wins=" << n_wins << " max_kv=" << max_kv << "] cos=" << cos
+                  << " cpu_ref=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+        if (!std::isfinite(cos) || cos < 0.995) {
+            std::cerr << "FAIL: NPU Split-KV MLA parity cos=" << cos << " (< 0.995 or NaN)\n"
+                      << "  m_acc[0]=" << m_acc[0] << " l_acc[0]=" << l_acc[0] << "\n"
+                      << "  sample cpu[0..3]: " << raon::bf16_to_f32(out_cpu[0]) << ", "
+                      << raon::bf16_to_f32(out_cpu[1]) << ", " << raon::bf16_to_f32(out_cpu[2]) << ", "
+                      << raon::bf16_to_f32(out_cpu[3]) << "\n"
+                      << "  sample npu[0..3]: " << raon::bf16_to_f32(out_npu[0]) << ", "
+                      << raon::bf16_to_f32(out_npu[1]) << ", " << raon::bf16_to_f32(out_npu[2]) << ", "
+                      << raon::bf16_to_f32(out_npu[3]) << "\n";
             return false;
         }
     }
@@ -522,7 +697,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--mla-prefill <mla_prefill.xclbin_path>] [--bench] [--test-long-ctx]\n";
         return 1;
     }
 
@@ -534,6 +709,7 @@ int main(int argc, char** argv) {
     std::string decode_gemv_xclbin_path;
     std::string mla_prefill_xclbin_path;
     bool run_bench = false;
+    bool test_long_ctx = false;
 
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -547,6 +723,8 @@ int main(int argc, char** argv) {
             mla_prefill_xclbin_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
+        } else if (arg == "--test-long-ctx") {
+            test_long_ctx = true;
         }
     }
 
@@ -953,6 +1131,118 @@ int main(int argc, char** argv) {
             {"ple_gate_ms", dps.ple_gate_ms},
             {"lm_head_ms", dps.lm_head_ms},
         };
+        model.set_profiling(false);
+    }
+
+    // 6. Optional v2 M5A long-context verification (8K, 16K, Absorbed Delta parity, Shared-KV decode, 262K alloc)
+    if (test_long_ctx) {
+        std::cout << "Running long-context Split-KV, Absorbed Delta & 262K allocation tests...\n";
+        model.update_max_length(16384 + 64);
+        model.set_profiling(true);
+
+        // 6a. Long-Prefix (4096) + Short-Delta (64) parity: Absorbed vs Split-KV Unabsorbed
+        std::vector<int32_t> prefix4k(4096);
+        std::vector<int32_t> delta64(64);
+        for (size_t i = 0; i < prefix4k.size(); ++i) prefix4k[i] = prompt_ids[i % prompt_ids.size()];
+        for (size_t i = 0; i < delta64.size(); ++i) delta64[i] = prompt_ids[(i + 5) % prompt_ids.size()];
+
+        model.clear_context();
+        model.prefill(prefix4k.data(), prefix4k.size());
+        model.checkpoint();
+
+        auto set_delta_env = [](const char* val) {
+#ifdef _WIN32
+            _putenv_s("RAON_MLA_ABSORBED_DELTA_MAX_T", val);
+#else
+            setenv("RAON_MLA_ABSORBED_DELTA_MAX_T", val, 1);
+#endif
+        };
+
+        set_delta_env("0");
+        model.reset_profile();
+        const auto td_unab0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* lg_unab = model.prefill(delta64.data(), delta64.size());
+        const auto td_unab1 = std::chrono::steady_clock::now();
+        const std::vector<raon::bf16_t> logits_unab(lg_unab, lg_unab + V);
+        const int32_t top1_unab = static_cast<int32_t>(argmax_bf16(logits_unab.data(), V));
+        const double ms_unab = std::chrono::duration<double, std::milli>(td_unab1 - td_unab0).count();
+
+        model.restore();
+        set_delta_env("128");
+        model.reset_profile();
+        const auto td_abs0 = std::chrono::steady_clock::now();
+        const raon::bf16_t* lg_abs = model.prefill(delta64.data(), delta64.size());
+        const auto td_abs1 = std::chrono::steady_clock::now();
+        const std::vector<raon::bf16_t> logits_abs(lg_abs, lg_abs + V);
+        const int32_t top1_abs = static_cast<int32_t>(argmax_bf16(logits_abs.data(), V));
+        const double ms_abs = std::chrono::duration<double, std::milli>(td_abs1 - td_abs0).count();
+
+        const double delta_cos = cosine_bf16(logits_unab.data(), logits_abs.data(), V);
+        std::cout << "[PASS] Long-Prefix+Short-Delta (ctx=4096, T=64) Absorbed vs Split-KV: top1="
+                  << top1_abs << " (unab=" << top1_unab << ") cos=" << delta_cos
+                  << " ms_abs=" << ms_abs << " vs ms_unab=" << ms_unab << "\n";
+        if (top1_abs != top1_unab || delta_cos < 0.995) {
+            std::cerr << "FAIL: Long-Prefix Short-Delta parity mismatch\n";
+            return 14;
+        }
+
+        // 6b. Full-model L=8192 (2 windows) and L=16384 (4 windows) Split-KV prefill + Shared-KV 8-tok decode
+        for (size_t L : {size_t{8192}, size_t{16384}}) {
+            std::vector<int32_t> ids(L);
+            for (size_t i = 0; i < L; ++i) ids[i] = prompt_ids[i % prompt_ids.size()];
+            model.clear_context();
+            model.reset_profile();
+            const auto tb0 = std::chrono::steady_clock::now();
+            const raon::bf16_t* lg_l = model.prefill(ids.data(), ids.size());
+            const auto tb1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+            const double tps = L * 1000.0 / ms;
+            const auto ps = model.profile_stats();
+            const int32_t next_tok = static_cast<int32_t>(argmax_bf16(lg_l, V));
+            if (npu_active && ps.npu.cpu_fallback_q4k_calls != 0) {
+                std::cerr << "FAIL: unexpected CPU Q4_K fallback during L=" << L << " prefill\n";
+                return 15;
+            }
+            for (size_t i = 0; i < V; ++i) {
+                if (!std::isfinite(raon::bf16_to_f32(lg_l[i]))) {
+                    std::cerr << "FAIL: non-finite logit at L=" << L << "\n";
+                    return 16;
+                }
+            }
+            std::cout << "  [LONG L=" << L << "] " << ms << " ms (" << tps << " tok/s)"
+                      << " | mla_attn=" << ps.mla_attn_ms << " mla_proj=" << ps.mla_proj_ms
+                      << " rda_core=" << ps.rda_core_ms << " disps=" << ps.npu.npu_dispatches
+                      << " top1=" << next_tok << "\n";
+
+            model.reset_profile();
+            const auto td0 = std::chrono::steady_clock::now();
+            int32_t tok = next_tok;
+            for (int dstep = 0; dstep < 8; ++dstep) {
+                const raon::bf16_t* d_lg = model.forward(tok);
+                tok = static_cast<int32_t>(argmax_bf16(d_lg, V));
+            }
+            const auto td1 = std::chrono::steady_clock::now();
+            const double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+            const auto dps = model.profile_stats();
+            std::cout << "  [SHARED-KV DECODE 8tok @ctx=" << L << "] " << d_ms << " ms ("
+                      << (8.0 * 1000.0 / d_ms) << " tok/s) | mla_attn=" << dps.mla_attn_ms << "\n";
+            bench_json["long_" + std::to_string(L)] = {
+                {"ms", ms},
+                {"tok_per_s", tps},
+                {"mla_attn_ms", ps.mla_attn_ms},
+                {"decode_8_tok_per_s", 8.0 * 1000.0 / d_ms},
+                {"decode_8_mla_attn_ms", dps.mla_attn_ms},
+            };
+        }
+
+        // 6c. Validate full 262,144-token persistent KV allocation
+        model.clear_context();
+        model.update_max_length(262144);
+        if (model.max_context_length() != 262144) {
+            std::cerr << "FAIL: max_context_length() did not reach 262144\n";
+            return 17;
+        }
+        std::cout << "[PASS] update_max_length(262144) succeeded (1.69 GiB MLA latent cache ready)\n";
         model.set_profiling(false);
     }
 

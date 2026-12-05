@@ -17,6 +17,7 @@ def flow_arch():
     total_rows = 4
     d_qk = 192
     d_v = 128
+    d_v_out = d_v + 8  # 128 output channels + 8 bf16 slots (FP32 m_w, l_w) per row
     lq = 16
     lk = 16
     lk_mt = 64
@@ -40,7 +41,7 @@ def flow_arch():
             v_mem_ty = mctx.data_ty("v_mem_ty", (lk_mt, d_v), bf16_dtype)
 
             o_ty = mctx.data_ty("o_ty", (64,), bf16_dtype)
-            o_mem_ty = mctx.data_ty("o_mem_ty", (lq * 4, d_v), bf16_dtype)
+            o_mem_ty = mctx.data_ty("o_mem_ty", (lq * 4, d_v_out), bf16_dtype)
             s_ty = mctx.data_ty("s_ty", (lq, lk_mt), bf16_dtype)
             m_ty = mctx.data_ty("m_ty", (lq, lk), bf16_dtype)
             y_ty = mctx.data_ty("y_ty", (lq, d_v), f32_dtype)
@@ -53,6 +54,7 @@ def flow_arch():
             mctx.parameter("lq_ct", lq_ct)
             mctx.parameter("d_qk", d_qk)
             mctx.parameter("d_v", d_v)
+            mctx.parameter("d_v_out", d_v_out)
 
             mctx.func(
                 "attn",

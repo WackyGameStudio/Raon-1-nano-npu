@@ -592,9 +592,11 @@ constexpr uint32_t kMlaCUs = 4;
 constexpr uint32_t kMlaHeadGroups = kMlaHeads / kMlaCUs;  // 8
 constexpr uint32_t kMlaDQk = 192;
 constexpr uint32_t kMlaDV = 128;
+constexpr uint32_t kMlaDVOut = kMlaDV + 8;  // 128 output channels + 8 bf16 metadata slots (FP32 m_w, l_w)
 constexpr uint32_t kMlaQStride = 128;
 constexpr uint32_t kMlaKvBlock = 64;
 constexpr uint32_t kMlaRtpAddr = 26624;  // rtp_core_{row}_{col} in input_with_addresses.mlir
+constexpr size_t kMlaDefaultKvWindow = 4096;
 
 inline void scale_bf16_row_avx512(
     const bf16_t* src, bf16_t* dst, size_t count, float scale) noexcept {
@@ -619,9 +621,11 @@ inline void scale_bf16_row_avx512(
 
 void build_mla_prefill_seq(
     npu_sequence* seq,
-    uint32_t l_begin,
-    uint32_t q_chunks,
-    uint32_t max_kv_blocks,
+    uint32_t active_l_begin,
+    uint32_t active_q_chunks,
+    uint32_t round_skip,
+    uint32_t kv_win_start,
+    uint32_t kv_win_blocks,
     uint32_t t_pad,
     uint32_t kv_pad) {
     static constexpr npu_tiles kIT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
@@ -630,9 +634,10 @@ void build_mla_prefill_seq(
     for (uint32_t row = 2; row < 6; ++row) {
         for (uint32_t col = 0; col < kColumns; ++col) {
             const npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, kMlaRtpAddr + 0, static_cast<int>(l_begin));
-            seq->rtp_write(tile, kMlaRtpAddr + 4, static_cast<int>(q_chunks));
-            seq->rtp_write(tile, kMlaRtpAddr + 8, static_cast<int>(max_kv_blocks));
+            seq->rtp_write(tile, kMlaRtpAddr + 0, static_cast<int>(active_l_begin));
+            seq->rtp_write(tile, kMlaRtpAddr + 4, static_cast<int>(active_q_chunks));
+            seq->rtp_write(tile, kMlaRtpAddr + 8, static_cast<int>(kv_win_blocks));
+            seq->rtp_write(tile, kMlaRtpAddr + 12, static_cast<int>(kv_win_start));
         }
     }
 
@@ -640,31 +645,32 @@ void build_mla_prefill_seq(
     const uint32_t k_head_elems = kv_pad * kMlaDQk;
 
     for (uint32_t hg = 0; hg < kMlaHeadGroups; ++hg) {
-        for (uint32_t round = 0; round < q_chunks; ++round) {
-            const uint32_t lq_cur = l_begin + round * kMlaQStride;
+        for (uint32_t round = 0; round < active_q_chunks; ++round) {
+            const uint32_t lq_cur = active_l_begin + round * kMlaQStride;
             const uint32_t kv_blocks = std::min<uint32_t>(
-                max_kv_blocks,
-                (lq_cur + kMlaQStride + (kMlaKvBlock - 1)) / kMlaKvBlock);
+                kv_win_blocks,
+                (lq_cur + kMlaQStride - kv_win_start + (kMlaKvBlock - 1)) / kMlaKvBlock);
+            const uint32_t q_round = round_skip + round;
             const int bd_offset = static_cast<int>((round % 2) * 8);
 
             for (uint32_t cu = 0; cu < kMlaCUs; ++cu) {
                 const uint32_t h = hg * kMlaCUs + cu;
-                const uint32_t q_base = h * t_pad * kMlaDQk + round * kMlaQStride * kMlaDQk;
-                const uint32_t o_base = h * t_pad * kMlaDV + round * kMlaQStride * kMlaDV;
+                const uint32_t q_base = h * t_pad * kMlaDQk + q_round * kMlaQStride * kMlaDQk;
+                const uint32_t o_base = h * t_pad * kMlaDVOut + q_round * kMlaQStride * kMlaDVOut;
                 const uint32_t kv_base = h * kv_head_elems;
                 const uint32_t even_col = 2 * cu;
                 const uint32_t odd_col = 2 * cu + 1;
 
-                // Receive O: rows 0..63 on IT[even_col], rows 64..127 on IT[odd_col]
+                // Receive O (+ FP32 m_w, l_w metadata): rows 0..63 on IT[even_col], rows 64..127 on IT[odd_col]
                 seq->npu_dma_memcpy_nd(
                     2, 0, S2MM, kIT[even_col], static_cast<npu_bd_id>(bd_offset + 0), it_channel_0,
                     {0, 0, 0, o_base},
-                    {1, 1, 64, kMlaDV}, {0, 0, kMlaDV, 1},
+                    {1, 1, 64, kMlaDVOut}, {0, 0, kMlaDVOut, 1},
                     -1, 0, true);
                 seq->npu_dma_memcpy_nd(
                     2, 0, S2MM, kIT[odd_col], static_cast<npu_bd_id>(bd_offset + 0), it_channel_0,
-                    {0, 0, 0, o_base + 64u * kMlaDV},
-                    {1, 1, 64, kMlaDV}, {0, 0, kMlaDV, 1},
+                    {0, 0, 0, o_base + 64u * kMlaDVOut},
+                    {1, 1, 64, kMlaDVOut}, {0, 0, kMlaDVOut, 1},
                     -1, 0, true);
 
                 // Send Q: rows 0..63 on IT[even_col] ch0, rows 64..127 on IT[even_col] ch1
@@ -734,6 +740,7 @@ struct XrtNpuLinearExecutor::Impl {
     bool mla_prefill_enabled = false;
     size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
     size_t mla_prefill_min_kv = 256;
+    size_t mla_kv_window = kMlaDefaultKvWindow;
     uint32_t lm_head_din = 0;
     uint32_t lm_head_vocab_valid = 0;
     uint32_t lm_head_vocab_pad = 0;
@@ -816,13 +823,18 @@ struct XrtNpuLinearExecutor::Impl {
     xrt::run lm_head_2slot_run;
 
     struct MlaShapeKey {
-        uint32_t l_begin;
-        uint32_t q_chunks;
-        uint32_t max_kv_blocks;
+        uint32_t active_l_begin;
+        uint32_t active_q_chunks;
+        uint32_t round_skip;
+        uint32_t kv_win_start;
+        uint32_t kv_win_blocks;
+        uint32_t t_pad;
         uint32_t kv_pad;
         bool operator<(const MlaShapeKey& o) const noexcept {
-            return std::tie(l_begin, q_chunks, max_kv_blocks, kv_pad) <
-                   std::tie(o.l_begin, o.q_chunks, o.max_kv_blocks, o.kv_pad);
+            return std::tie(active_l_begin, active_q_chunks, round_skip,
+                            kv_win_start, kv_win_blocks, t_pad, kv_pad) <
+                   std::tie(o.active_l_begin, o.active_q_chunks, o.round_skip,
+                            o.kv_win_start, o.kv_win_blocks, o.t_pad, o.kv_pad);
         }
     };
     struct MlaAppRun {
@@ -871,6 +883,14 @@ struct XrtNpuLinearExecutor::Impl {
                 } else {
                     mla_prefill_min_kv = static_cast<size_t>(parsed_mla);
                 }
+            }
+        }
+        if (const char* env_win = std::getenv("RAON_MLA_KV_WIN")) {
+            char* end = nullptr;
+            const unsigned long parsed_win = std::strtoul(env_win, &end, 10);
+            if (end != env_win && parsed_win >= 128) {
+                const size_t rounded = round_up(static_cast<size_t>(parsed_win), kMlaQStride);
+                mla_kv_window = std::clamp<size_t>(rounded, 128, 32768);
             }
         }
 
@@ -1356,7 +1376,7 @@ struct XrtNpuLinearExecutor::Impl {
                 mla_bo_q = mla_prefill_mgr->create_bo_buffer<uint16_t>(
                     static_cast<size_t>(kMlaHeads) * mla_cap_t_pad * kMlaDQk);
                 mla_bo_o = mla_prefill_mgr->create_bo_buffer<uint16_t>(
-                    static_cast<size_t>(kMlaHeads) * mla_cap_t_pad * kMlaDV);
+                    static_cast<size_t>(kMlaHeads) * mla_cap_t_pad * kMlaDVOut);
             }
             if (kv_pad > mla_cap_kv_pad) {
                 mla_cap_kv_pad = std::max<size_t>(kv_pad, 512);
@@ -1425,12 +1445,15 @@ struct XrtNpuLinearExecutor::Impl {
         const MlaShapeKey key{
             static_cast<uint32_t>(l_begin),
             q_chunks,
+            0u,
+            0u,
             max_kv_blocks,
+            static_cast<uint32_t>(t_pad),
             static_cast<uint32_t>(kv_pad),
         };
         auto it = mla_apps.find(key);
         if (it == mla_apps.end()) {
-            if (mla_apps.size() >= 16) {
+            if (mla_apps.size() >= 32) {
                 mla_apps.clear();
             }
             MlaAppRun entry{mla_prefill_mgr->create_app(), {}};
@@ -1438,6 +1461,8 @@ struct XrtNpuLinearExecutor::Impl {
                 entry.app.seq(),
                 static_cast<uint32_t>(l_begin),
                 q_chunks,
+                0u,
+                0u,
                 max_kv_blocks,
                 static_cast<uint32_t>(t_pad),
                 static_cast<uint32_t>(kv_pad));
@@ -1452,7 +1477,7 @@ struct XrtNpuLinearExecutor::Impl {
 
         const size_t o_sync_bytes = std::min<size_t>(
             mla_bo_o.bo().size(),
-            round_up(static_cast<size_t>(kMlaHeads) * t_pad * kMlaDV * sizeof(bf16_t), 4096));
+            round_up(static_cast<size_t>(kMlaHeads) * t_pad * kMlaDVOut * sizeof(bf16_t), 4096));
         mla_bo_o.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, o_sync_bytes, 0);
 
         const auto* bo_o = reinterpret_cast<const bf16_t*>(mla_bo_o.data());
@@ -1461,7 +1486,7 @@ struct XrtNpuLinearExecutor::Impl {
         pool.parallel_for(t_tokens, t_grain, [&](size_t tb, size_t te) {
             for (size_t t = tb; t < te; ++t) {
                 for (size_t h = 0; h < kMlaHeads; ++h) {
-                    const bf16_t* src_o = bo_o + h * t_pad * kMlaDV + (q_pad_front + t) * kMlaDV;
+                    const bf16_t* src_o = bo_o + (h * t_pad + q_pad_front + t) * kMlaDVOut;
                     bf16_t* dst = out_tok_major + t * out_tok_stride + h * kMlaDV;
                     if (gate_in != nullptr) {
                         const bf16_t* gh = gate_in + t * gate_row_stride + gate_col_offset + h * kMlaDV;
@@ -1476,6 +1501,193 @@ struct XrtNpuLinearExecutor::Impl {
                     } else {
                         std::memcpy(dst, src_o, kMlaDV * sizeof(bf16_t));
                     }
+                }
+            }
+        });
+        const auto t3 = clock::now();
+
+        h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    }
+
+    void execute_mla_prefill_window_locked(
+        const bf16_t* q_tok_major,
+        const bf16_t* kv_exp_win,
+        const bf16_t* k_pe_win,
+        size_t latent_width,
+        size_t ctx_start,
+        size_t t_tokens,
+        size_t win_start,
+        size_t win_len,
+        float softmax_scale,
+        bool reuse_packed_q,
+        float* y_acc_tok_major,
+        float* m_acc_tok_major,
+        float* l_acc_tok_major) {
+        using clock = std::chrono::steady_clock;
+        timed_npu_calls += 1;
+
+        const size_t l_begin = (ctx_start / kMlaQStride) * kMlaQStride;
+        const size_t q_pad_front = ctx_start - l_begin;
+        const size_t t_pad = round_up(q_pad_front + t_tokens, kMlaQStride);
+        const size_t active_l_begin = std::max<size_t>(l_begin, win_start);
+        if (active_l_begin >= l_begin + t_pad) {
+            return;
+        }
+        const uint32_t round_skip = static_cast<uint32_t>((active_l_begin - l_begin) / kMlaQStride);
+        const uint32_t active_q_chunks = static_cast<uint32_t>((l_begin + t_pad - active_l_begin) / kMlaQStride);
+        const size_t kv_pad = round_up(win_len, kMlaKvBlock);
+        const uint32_t kv_win_blocks = static_cast<uint32_t>(kv_pad / kMlaKvBlock);
+
+        const bool need_pack_q = !reuse_packed_q || (t_pad > mla_cap_t_pad);
+        if (t_pad > mla_cap_t_pad || kv_pad > mla_cap_kv_pad) {
+            mla_apps.clear();
+            if (t_pad > mla_cap_t_pad) {
+                mla_cap_t_pad = std::max<size_t>(t_pad, 512);
+                mla_bo_q = mla_prefill_mgr->create_bo_buffer<uint16_t>(
+                    static_cast<size_t>(kMlaHeads) * mla_cap_t_pad * kMlaDQk);
+                mla_bo_o = mla_prefill_mgr->create_bo_buffer<uint16_t>(
+                    static_cast<size_t>(kMlaHeads) * mla_cap_t_pad * kMlaDVOut);
+            }
+            if (kv_pad > mla_cap_kv_pad) {
+                mla_cap_kv_pad = std::max<size_t>(kv_pad, 512);
+                mla_bo_kv = mla_prefill_mgr->create_bo_buffer<uint16_t>(
+                    static_cast<size_t>(kMlaHeads) * mla_cap_kv_pad * (kMlaDQk + kMlaDV));
+            }
+        }
+
+        const auto t0 = clock::now();
+        auto* bo_q = reinterpret_cast<bf16_t*>(mla_bo_q.data());
+        auto* bo_kv = reinterpret_cast<bf16_t*>(mla_bo_kv.data());
+        constexpr size_t q_tok_stride = kMlaHeads * kMlaDQk;          // 6144
+        constexpr size_t kv_exp_stride = kMlaHeads * (128u + kMlaDV); // 8192
+        const size_t pe_offset = latent_width - 64u;                  // 512
+        const size_t kv_head_elems = kv_pad * (kMlaDQk + kMlaDV);
+        const size_t k_head_elems = kv_pad * kMlaDQk;
+
+        pool.parallel_for(kMlaHeads, 1, [&](size_t hb, size_t he) {
+            for (size_t h = hb; h < he; ++h) {
+                if (need_pack_q) {
+                    bf16_t* q_dst_h = bo_q + h * t_pad * kMlaDQk;
+                    if (q_pad_front > 0) {
+                        std::memset(q_dst_h, 0, q_pad_front * kMlaDQk * sizeof(bf16_t));
+                    }
+                    for (size_t t = 0; t < t_tokens; ++t) {
+                        const bf16_t* q_src = q_tok_major + t * q_tok_stride + h * kMlaDQk;
+                        bf16_t* q_dst = q_dst_h + (q_pad_front + t) * kMlaDQk;
+                        scale_bf16_row_avx512(q_src, q_dst, kMlaDQk, softmax_scale);
+                    }
+                    const size_t q_used = q_pad_front + t_tokens;
+                    if (q_used < t_pad) {
+                        std::memset(
+                            q_dst_h + q_used * kMlaDQk,
+                            0,
+                            (t_pad - q_used) * kMlaDQk * sizeof(bf16_t));
+                    }
+                }
+
+                bf16_t* k_dst_h = bo_kv + h * kv_head_elems;
+                bf16_t* v_dst_h = k_dst_h + k_head_elems;
+                for (size_t s = 0; s < win_len; ++s) {
+                    const bf16_t* src_kv = kv_exp_win + s * kv_exp_stride + h * 256u;
+                    const bf16_t* src_pe = k_pe_win + s * latent_width + pe_offset;
+                    bf16_t* k_dst = k_dst_h + s * kMlaDQk;
+                    std::memcpy(k_dst, src_kv, 128u * sizeof(bf16_t));
+                    std::memcpy(k_dst + 128u, src_pe, 64u * sizeof(bf16_t));
+                    std::memcpy(v_dst_h + s * kMlaDV, src_kv + 128u, kMlaDV * sizeof(bf16_t));
+                }
+                if (win_len < kv_pad) {
+                    const size_t kv_tail = kv_pad - win_len;
+                    std::memset(k_dst_h + win_len * kMlaDQk, 0, kv_tail * kMlaDQk * sizeof(bf16_t));
+                    std::memset(v_dst_h + win_len * kMlaDV, 0, kv_tail * kMlaDV * sizeof(bf16_t));
+                }
+            }
+        });
+
+        if (need_pack_q) {
+            const size_t q_sync_bytes = std::min<size_t>(
+                mla_bo_q.bo().size(),
+                round_up(static_cast<size_t>(kMlaHeads) * t_pad * kMlaDQk * sizeof(bf16_t), 4096));
+            mla_bo_q.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, q_sync_bytes, 0);
+        }
+        const size_t kv_sync_bytes = std::min<size_t>(
+            mla_bo_kv.bo().size(),
+            round_up(static_cast<size_t>(kMlaHeads) * kv_head_elems * sizeof(bf16_t), 4096));
+        mla_bo_kv.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_sync_bytes, 0);
+        const auto t1 = clock::now();
+
+        const MlaShapeKey key{
+            static_cast<uint32_t>(active_l_begin),
+            active_q_chunks,
+            round_skip,
+            static_cast<uint32_t>(win_start),
+            kv_win_blocks,
+            static_cast<uint32_t>(t_pad),
+            static_cast<uint32_t>(kv_pad),
+        };
+        auto it = mla_apps.find(key);
+        if (it == mla_apps.end()) {
+            if (mla_apps.size() >= 32) {
+                mla_apps.clear();
+            }
+            MlaAppRun entry{mla_prefill_mgr->create_app(), {}};
+            build_mla_prefill_seq(
+                entry.app.seq(),
+                static_cast<uint32_t>(active_l_begin),
+                active_q_chunks,
+                round_skip,
+                static_cast<uint32_t>(win_start),
+                kv_win_blocks,
+                static_cast<uint32_t>(t_pad),
+                static_cast<uint32_t>(kv_pad));
+            entry.run = entry.app.create_run(mla_bo_o, mla_bo_q, mla_bo_kv);
+            it = mla_apps.emplace(key, std::move(entry)).first;
+        }
+        it->second.run.start();
+        flm::npu::wait_for_completion(it->second.run, "raon_mla_prefill_win");
+        dispatch_count.fetch_add(1, std::memory_order_relaxed);
+        timed_dispatches += 1;
+        const auto t2 = clock::now();
+
+        const size_t o_sync_bytes = std::min<size_t>(
+            mla_bo_o.bo().size(),
+            round_up(static_cast<size_t>(kMlaHeads) * t_pad * kMlaDVOut * sizeof(bf16_t), 4096));
+        mla_bo_o.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, o_sync_bytes, 0);
+
+        const auto* bo_o = reinterpret_cast<const bf16_t*>(mla_bo_o.data());
+        constexpr size_t acc_tok_stride = kMlaHeads * kMlaDV;
+        const size_t t_grain = std::max<size_t>(1, t_tokens / (pool.num_threads() * 2));
+        pool.parallel_for(t_tokens, t_grain, [&](size_t tb, size_t te) {
+            for (size_t t = tb; t < te; ++t) {
+                if (ctx_start + t < active_l_begin) {
+                    continue;
+                }
+                for (size_t h = 0; h < kMlaHeads; ++h) {
+                    const bf16_t* o_src = bo_o + (h * t_pad + q_pad_front + t) * kMlaDVOut;
+                    float m_w = 0.0f;
+                    float l_w = 0.0f;
+                    std::memcpy(&m_w, o_src + kMlaDV, sizeof(float));
+                    std::memcpy(&l_w, o_src + kMlaDV + 2, sizeof(float));
+                    if (!(l_w > 0.0f)) {
+                        continue;
+                    }
+                    float& m_acc = m_acc_tok_major[t * kMlaHeads + h];
+                    float& l_acc = l_acc_tok_major[t * kMlaHeads + h];
+                    float* y_dst = y_acc_tok_major + t * acc_tok_stride + h * kMlaDV;
+                    const float m_new = std::max(m_acc, m_w);
+                    const float alpha_old = (l_acc > 0.0f) ? std::exp(m_acc - m_new) : 0.0f;
+                    const float alpha_new = std::exp(m_w - m_new);
+                    const float w_new = l_w * alpha_new;
+                    const __m512 va_old = _mm512_set1_ps(alpha_old);
+                    const __m512 vw_new = _mm512_set1_ps(w_new);
+                    for (size_t d = 0; d < kMlaDV; d += 16) {
+                        const __m512 yo = _mm512_loadu_ps(y_dst + d);
+                        const __m512 ow = load_bf16_16_as_f32_v(o_src + d);
+                        _mm512_storeu_ps(y_dst + d, _mm512_fmadd_ps(vw_new, ow, _mm512_mul_ps(va_old, yo)));
+                    }
+                    l_acc = l_acc * alpha_old + w_new;
+                    m_acc = m_new;
                 }
             }
         });
@@ -1539,6 +1751,10 @@ bool XrtNpuLinearExecutor::is_mla_prefill_npu_active() const noexcept {
     return impl_->enabled && impl_->mla_prefill_enabled;
 }
 
+size_t XrtNpuLinearExecutor::max_mla_kv_window() const noexcept {
+    return impl_->mla_kv_window;
+}
+
 bool XrtNpuLinearExecutor::mla_prefill_attention(
     const bf16_t* q_tok_major,
     const bf16_t* kv_exp_tok_major,
@@ -1553,6 +1769,7 @@ bool XrtNpuLinearExecutor::mla_prefill_attention(
     size_t gate_col_offset) {
     if (!impl_->enabled || !impl_->mla_prefill_enabled || t_tokens < 16 ||
         (ctx_start + t_tokens) < impl_->mla_prefill_min_kv ||
+        (ctx_start + t_tokens) > 65536u ||
         latent_width < 64u) {
         return false;
     }
@@ -1561,6 +1778,34 @@ bool XrtNpuLinearExecutor::mla_prefill_attention(
         q_tok_major, kv_exp_tok_major, k_pe_cache, latent_width,
         ctx_start, t_tokens, softmax_scale, out_tok_major,
         gate_in, gate_row_stride, gate_col_offset);
+    return true;
+}
+
+bool XrtNpuLinearExecutor::mla_prefill_window(
+    const bf16_t* q_tok_major,
+    const bf16_t* kv_exp_win,
+    const bf16_t* k_pe_win,
+    size_t latent_width,
+    size_t ctx_start,
+    size_t t_tokens,
+    size_t win_start,
+    size_t win_len,
+    float softmax_scale,
+    bool reuse_packed_q,
+    float* y_acc_tok_major,
+    float* m_acc_tok_major,
+    float* l_acc_tok_major) {
+    if (!impl_->enabled || !impl_->mla_prefill_enabled || t_tokens < 16 ||
+        (ctx_start + t_tokens) < impl_->mla_prefill_min_kv ||
+        win_len == 0 || win_len > 65536u || (win_start % kMlaQStride) != 0 ||
+        latent_width < 64u || !y_acc_tok_major || !m_acc_tok_major || !l_acc_tok_major) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->execute_mla_prefill_window_locked(
+        q_tok_major, kv_exp_win, k_pe_win, latent_width,
+        ctx_start, t_tokens, win_start, win_len, softmax_scale, reuse_packed_q,
+        y_acc_tok_major, m_acc_tok_major, l_acc_tok_major);
     return true;
 }
 
