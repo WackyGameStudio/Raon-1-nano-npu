@@ -1,70 +1,218 @@
 # Raon-1-nano-npu
 
-`KRAFTON/Raon-1-nano` 모델을 AMD Ryzen AI **XDNA 2 (`npu2` / `aie2p`) NPU** 환경(**FastFlowLM** `model_extension` C ABI v1 및 **FastFlow-SDK / amd/IRON**)으로 포팅하기 위한 아키텍처 설계 및 구현 프로젝트입니다.
+`KRAFTON/Raon-1-nano` (`3.1B`) 모델을 AMD Ryzen AI **XDNA 2 (`npu2` / `aie2p`) NPU** 및 **FastFlowLM (`flm.exe`)** 환경에서 네이티브로 가속 실행하기 위한 **v1.0 하이브리드 추론 엔진**입니다.
 
-> **현재 상태:** 아키텍처 조사 및 소스 검증 완료, 설계 문서 확정 단계 (Phase 0 착수 예정)
+> **v1.0 완성 상태:** `flm.exe --model-extension` C ABI v1 플러그인(`raon_model_extension.dll`), 직접 설계·컴파일한 **커스텀 XDNA 2 `.xclbin` 커널 3종**, 그리고 **Zen 5 AVX-512** 호스트 최적화를 통합해 실사용급 추론 성능을 달성했습니다.
+> - **Prefill `L = 512`:** **`836.29 tok/s`** (`0.61 s` — 초기 Phase 2B `65.55 tok/s` 대비 **12.8x**, Phase 2.5 대비 **3.01x**)
+> - **Prefill `L = 4096`:** **`735.99 tok/s`** (`5.57 s` — Phase 2.5 `30.66 s` 대비 **5.51x**)
+> - **Decode `M = 1`:** **`31.8 ~ 35.3 tok/s`** (라이브 `flm.exe serve`: 단문 `35.30 tok/s`, 256토큰 장문 `32.68 tok/s`)
+> - **Live `flm.exe serve` (`--ctx-len 8192`):** 모델 로드 **`1.10 s`**, 735토큰 프롬프트 **`750.31 tok/s`** (TTFT `0.98 s`)
 
 ---
 
-## 프로젝트 개요
+## 프로젝트 개요: 왜 전용 포팅이 필요한가?
 
-`KRAFTON/Raon-1-nano`는 총 3.13B 파라미터(보조 MTP 55M 제외) 중 절반 이상인 1.60B가 룩업 전용 **Per-Layer Embeddings(PLE)** 테이블이며, 실제 토큰당 행렬 연산에 참여하는 활성 가중치는 **1.53B**(연산 코어 1.13B + 공유 `lm_head` 0.40B)에 불과해 온디바이스 NPU 추론에 매우 유리한 구조를 가집니다.
+`KRAFTON/Raon-1-nano`는 총 `3.13B` 파라미터 중 `1.60B`가 룩업 전용 **Per-Layer Embeddings(PLE)**이고 실제 토큰당 행렬 연산에 참여하는 활성 가중치는 **`1.53B`**(코어 `1.13B` + 공유 `lm_head` `0.40B`)로 온디바이스 NPU 추론에 유리합니다.
 
-그러나 기존 `ROCm/FLM_Q4NX_Converter`만으로는 실행할 수 없으며, 아래 4가지 비표준 하이브리드 구조를 FastFlowLM 생태계에 맞게 직접 구현해야 합니다.
+다만 표준 Transformer가 아닌 4가지 비표준 하이브리드 구조를 사용하므로 범용 변환기만으로는 실행할 수 없어 전용 C++20 엔진과 커스텀 NPU 커널을 구현했습니다.
 
-- **Raon Delta Attention (RDA, 18층):** 랭크-128 채널별 저랭크 감쇠(`f_a_proj` → `f_b_proj`), 분리형 삭제/쓰기 이중 게이트(`b_proj`, `rda_w_proj`), 단기 인과 합성곱(`ShortConv`, kernel=4), FP32 순환 상태(`[16, 128, 128]`).
-- **NoPE Gated MLA (6층):** 회전 위치 인코딩 없는 192차원 내적(`mla_use_nope=True`), 6.75 KiB/토큰 잠재 KV 캐시(`512 + 64` BF16), 디코드 시 행렬 흡수($W_{UK}, W_{UV}$ 분리), 시그모이드 출력 게이트.
+- **Raon Delta Attention (RDA, 18층):** 16헤드(`d=128`), 랭크-128 채널별 벡터 감쇠(`f_a_proj → f_b_proj`, `gate_lower_bound=-5.0`), 인과 합성곱(`ShortConv`, kernel=4), `[16, 128, 128]` 순환 상태 (`O(1)` 메모리).
+- **NoPE Gated MLA (6층):** 32헤드, `192`차원 내적(`128` nope + `64` rope, `mla_use_nope=true`), `6.75 KiB/토큰` 잠재 KV 캐시(`512 + 64` BF16), 시그모이드 출력 게이트.
 - **Raon-mHC (전 층 48사이트):** 4-스트림 잔차 하이퍼커넥션, 헬메르트 기저(Helmert basis) 기반 FP32 라우팅·혼합.
-- **Per-Layer Embeddings (PLE, 24층):** `[259840, 24×256]` 룩업 테이블(`read-only mmap`)과 `Raon1NanoPerLayerInputGate`(`gelu_tanh` + 4-스트림 브로드캐스트 가산).
+- **Per-Layer Embeddings (PLE, 24층):** `[259840, 24×256]` `read-only mmap` 룩업 테이블과 `gelu_tanh` 게이팅.
 
-또한 FastFlowLM 내장 채팅 포맷 조사 결과, `Raon-1-nano`의 도구 호출 및 `<think>...</think>` 템플릿은 FastFlowLM `src/common/chat/chat_format.cpp`에 이미 존재하는 **`qwen_xml`** 포맷과 일치하므로, FastFlowLM 코어 수정 없이 `--model-extension` 플러그인만으로 통합할 수 있습니다.
+채팅 및 도구 호출(`<think>...</think>`) 템플릿은 FastFlowLM에 이미 내장된 **`qwen_xml`** 포맷과 호환되므로 `flm.exe` 코어 수정 없이 `--model-extension` 플러그인만으로 통합됩니다.
+
+---
+
+## 하이브리드 실행 아키텍처 (NPU + CPU 분업)
+
+각 연산의 연산 강도(Arithmetic Intensity)와 AIE2p 64 KB 로컬 메모리 제약에 맞춰 **XDNA 2 NPU**와 **Zen 5 AVX-512 CPU**가 역할을 나눕니다.
+
+```text
+입력 토큰 ──▶ PLE(mmap) + mHC(AVX-512 L3타일)
+                   │
+      ┌────────────┴────────────┐
+      ▼                         ▼
+[Prefill (M >= 16)]       [Decode (M = 1)]
+ • Q4_K 대형 GEMM /        • Q4_K GEMV + 체인 SwiGLU MLP
+   Fused SwiGLU MLP          + Q8_NPU lm_head (259,840 어휘)
+   ▶ mm_rtm2_glu.xclbin      ▶ raon_decode_gemv.xclbin (단일 컨텍스트)
+ • Unabsorbed MLA          • Absorbed MLA (AVX-512)
+   ▶ raon_mla_prefill.xclbin  • RDA Step (AVX-512)
+ • RDA Core (Zero-hsum 전치 WY, AVX-512)
+```
+
+| 실행 계층 | 담당 커널 / 소스 | 수행 연산 및 핵심 설계 |
+|---|---|---|
+| **NPU Prefill GEMM** | `mm_rtm2_glu.xclbin` (FLM 내장) | 동적 행 수(`rtm`) `Q4_K` 행렬곱 + NPU 내부 `SwiGLU` 융합(`mlp_gate_up`) |
+| **NPU Prefill MLA** | `raon_mla_prefill.xclbin` ([kernels/raon_mla_prefill](kernels/raon_mla_prefill/)) | 패딩 없는 Raon 전용 FlashAttention (`DH_QK=192`, `DH_V=128`, 32헤드), 4 CU |
+| **NPU Decode 통합** | `raon_decode_gemv.xclbin` ([kernels/raon_decode_gemv](kernels/raon_decode_gemv/)) | 단일 `hw_context` 내 `mode 0`(`Q4_K` GEMV) · `mode 1`(체인 Fused MLP) · `mode 2`(`Q8_NPU` `lm_head`) 통합 (별도 [kernels/raon_lm_head_q8](kernels/raon_lm_head_q8/) 단독 커널 포함) |
+| **CPU AVX-512 호스트** | [avx512_math.hpp](src/core/avx512_math.hpp), [cpu_linear_executor.cpp](src/core/cpu_linear_executor.cpp), [raon_model.cpp](src/core/raon_model.cpp), [xrt_linear_executor.cpp](src/core/xrt_linear_executor.cpp) | 상태 전치(`S_T`) Zero-`hsum` WY RDA(`C=16`), 8-토큰 레지스터 블록 Q8/BF16 GEMM, L3 타일드 `mHC`/`PLE`, MLA 게이트 언팩 |
+
+> **왜 RDA 코어는 CPU AVX-512에 남겼는가?**
+> FLM의 `gate_delta_net_prefill`은 헤드당 스칼라 감쇠를 사용하지만, Raon RDA는 키별 **벡터 감쇠(`alpha[128]`)**와 `[128, 128]` 순환 상태를 유지해야 하므로 64 KB AIE2p 타일 L1에 상주시킬 경우 잦은 컨텍스트 스위치로 메모리 병목이 커집니다. 대신 상태 전치 + 수직 FMA WY 알고리즘으로 `rda_core`를 최대 **2.29x**(`L=512`) 단축했습니다.
+
+---
+
+## 성능 벤치마크 및 정확도 검증
+
+테스트 환경: **AMD Ryzen AI 7 350** (XDNA 2 `npu2`, 8코어/16스레드 Zen 5, 64 GB RAM, Windows 11, FastFlowLM `v1.0.14`)
+
+### 1. 단계별 오프라인 벤치마크 (`raon_core_test.exe --bench`)
+
+| 워크로드 | Phase 2.5 NPU | Phase 3A (`mm_rtm2_glu`) | Phase 3B M2 (디코드) | Phase 3B M3 (`mla_prefill`) | **v1.0 / M4 (AVX-512)** | P2.5 대비 배속 |
+|---|---:|---:|---:|---:|---:|---:|
+| **Prefill `L = 28`** | `104.45 tok/s` (`268.1 ms`) | `219.10 tok/s` | — | — | **`271.84 tok/s`** (`103.00 ms`) | **2.60x** |
+| **Prefill `L = 128`** | `242.56 tok/s` | `356.50 tok/s` | — | — | **`591.29 tok/s`** (`216.48 ms`) | **2.44x** |
+| **Prefill `L = 512`** | `278.12 tok/s`* (`1840.9 ms`) | `436.62 tok/s` | `444.49 tok/s` | `568.12 tok/s` | **`836.29 tok/s`** (`612.23 ms`) | **3.01x** |
+| **Prefill `L = 2048`** | `182.02 tok/s` | `334.91 tok/s` | `359.39 tok/s` | `603.65 tok/s` | **`797.16 tok/s`** (`2569.14 ms`) | **4.38x** |
+| **Prefill `L = 4096`** | `133.61 tok/s` (`30655.4 ms`) | `268.86 tok/s` | `279.05 tok/s` | `580.84 tok/s` | **`735.99 tok/s`** (`5565.32 ms`) | **5.51x** |
+| **Decode `32tok @ctx=512`** | `23.57 tok/s` | `18.40 tok/s` | `30.04 tok/s` | `31.75 tok/s` | **`31.81 tok/s`** (23-tok **`32.99 tok/s`**) | **1.35x** |
+
+*\* Phase 2.5 이전 최초 NPU 버전(Phase 2B)의 `L = 512` 속도는 `65.55 tok/s`로, 최초 대비 **12.76x** 향상되었습니다.*
+
+### 2. 라이브 `flm.exe serve` 실측 (`--ctx-len 8192`)
+
+| 시나리오 | 입력 → 출력 토큰 | Prefill 속도 (TTFT) | Decode 속도 |
+|---|---|---:|---:|
+| **`short_ko`** (한국어 단문) | `20 → 12 tok` | `143.58 tok/s` (`0.139 s`) | **`35.30 tok/s`** |
+| **`long_200plus`** (기술 설명 생성) | `33 → 256 tok` | `295.09 tok/s` (`0.112 s`) | **`32.68 tok/s`** |
+| **`long_prefill_600`** (장문 요약) | `735 → 60 tok` | **`750.31 tok/s`** (`0.980 s`) | **`30.53 tok/s`** |
+
+### 3. 수치 정합성 및 안정성 (`ALL RAON_CORE C++ TESTS PASSED`)
+- **Python BF16 오라클 일치:** `L = 28` (`top1 = 171038 == oracle`), `L = 512` (`top1 = 626 == 626`) 100% 일치
+- **커널·모드 간 정밀도:** WY vs Serial RDA `cos = 0.999956`, NPU vs CPU MLA `cos = 0.999268`, 직접 NPU `Q8_NPU` `lm_head` `cos = 0.999992` (`argmax` 100% 일치)
+- **안정성:** `checkpoint()` / `restore()` 프리픽스 캐시 복원 비트 단위 일치, **312회 연속 NPU 디스패치** 중 타임아웃/폴백 **0건**
 
 ---
 
 ## 하드웨어 호환성 매트릭스
 
-본 프로젝트의 실행 타깃은 **AMD XDNA 2 (`npu2` / `aie2p`)** 아키텍처 기반 프로세서입니다.
-
 | 구분 | 프로세서 / 라인업 | 지원 여부 | 비고 |
 | :--- | :--- | :---: | :--- |
-| **AMD XDNA 2 (`npu2`)** | **Ryzen AI 300 시리즈** (Krackan Point: AI 5 340, AI 7 350 등 / Strix Point: AI 9 365, HX 370/375 등) | **지원** | 4×8 (32 연산 타일) XDNA 2 구조 기준 |
-| **AMD XDNA 2 (`npu2`)** | **Ryzen AI Max / Max+ 300 시리즈** (Strix Halo) | **지원** | 고대역폭 통합 메모리로 디코드 성능 대폭 유리 |
-| **AMD XDNA 2 (`npu2`)** | **Ryzen AI 400 시리즈** (Gorgon Point), **Z2 Extreme** | **지원** | FastFlowLM 공식 XDNA 2 호환 대상 |
-| **AMD XDNA 1 (`npu1`)** | Ryzen 7040 (Phoenix), 8040 (Hawk Point), Ryzen 200 시리즈 | **미지원** | 5×4 타일 구조·명령어 차이로 FastFlowLM 미지원 |
-| **타사 NPU** | Intel Core Ultra NPU, Qualcomm Hexagon NPU 등 | **미지원** | OpenVINO / QNN 등 별도 스택 필요 (아키텍처 설계 패턴만 참고 가능) |
+| **AMD XDNA 2 (`npu2`)** | **Ryzen AI 300 시리즈** (AI 5 340, AI 7 350, AI 9 365, HX 370/375 등) | **지원** | 4×8 (32 연산 타일) XDNA 2 기준 검증 완료 |
+| **AMD XDNA 2 (`npu2`)** | **Ryzen AI Max / Max+ 300 시리즈** (Strix Halo) | **지원** | 고대역폭 통합 메모리로 디코드 성능 유리 |
+| **AMD XDNA 2 (`npu2`)** | **Ryzen AI 400 시리즈**, **Z2 Extreme** | **지원** | FastFlowLM 공식 XDNA 2 호환 대상 |
+| **AMD XDNA 1 (`npu1`)** | Ryzen 7040 / 8040 / 200 시리즈 | **미지원** | 5×4 타일 구조·명령어 차이로 미지원 |
 
-> **시스템 RAM 권장 사항:** PLE 테이블 `read-only mmap` 적용 시 16 GB RAM 환경에서도 단문~중문 추론은 가능하나, 128K–262K 초장문 컨텍스트 및 다중 Prefix Cache 슬롯 운용에는 32 GB 이상(64 GB 권장)의 시스템 메모리를 권장합니다.
-
----
-
-## 설계 핵심 요약
-
-1. **런타임 중립 코어 + `model_extension.h` C ABI v1:**
-   `raon_core`(모델 그래프, Q4NX mmap 로더, AVX-512 호스트 연산, 상태 스냅샷)와 얇은 NPU 실행기(`INpuLinearExecutor`: XRT / HRX)를 분리하여 Windows 제품판 `flm`(XRT)과 `fastflow-sdk`(HRX) 양쪽을 지원합니다.
-2. **단계적 커널 전략 (Zero-Custom-xclbin MVP → 커스텀 IRON 커널):**
-   Phase 2 MVP에서는 FastFlowLM에 이미 포함된 타일드 GEMM/GEMV 및 `lm_head` 커널만 재사용해 수치 정합성(PyTorch FP32/BF16 오라클 대비 입력 고정 리플레이)을 먼저 확보하고, Phase 2.5 WY-청크 병렬 RDA를 거쳐 Phase 3에서 32타일 V-분할(`16헤드 × 2타일`) `RDA_prefill.xclbin`을 도입합니다.
-3. **가중치 세로 융합 및 NPU+CPU 하이브리드 분할:**
-   MLP `[gate; up]`, RDA `[q; k; v; g; f_a]`, MLA `[q_a; kv_a; g]`를 Q4NX 패킹 시 결합하고, 소형 FP32 민감 연산(`RaonMHC`, `ShortConv`, `Raon1NanoPerLayerInputGate`, 디코드 RDA)은 스레드 상한을 둔 Zen 5 AVX-512 풀에서 실행해 호스트-NPU 디스패치 병목을 줄입니다.
-4. **멀티턴 Prefix Cache 지원:**
-   RDA 순환 상태(18.00 MiB) + ShortConv 상태(1.27 MiB) = 총 **19.27 MiB/슬롯** 스냅샷으로 `checkpoint()` / `restore()`를 지원합니다.
+> **시스템 RAM 권장 사항:** PLE 테이블 `read-only mmap` 덕분에 16 GB RAM에서도 단문~중문 실행은 가능하지만, `32K` 이상 장문 컨텍스트 운용에는 32 GB 이상(64 GB 권장)을 권장합니다.
 
 ---
 
-## 저장소 구조 및 문서
+## 빠른 시작 (빌드 및 실행 가이드)
+
+### 1. 사전 준비
+- **OS / 런타임:** Windows 11, AMD XDNA 2 NPU 드라이버, **FastFlowLM `v1.0.14+`** (`flm.exe`)
+- **빌드 도구:** Visual Studio Build Tools (MSVC, `/arch:AVX512`), `cmake >= 3.22`, `ninja`, Rust 툴체인(`tokenizers-cpp` 빌드용)
+- **참조 의존성 (`refs/`, git 미포함):**
+  - `refs/FastFlowLM` (`ROCm/FastFlowLM` 체크아웃)
+  - `refs/xrt_win_deps` (XRT 헤더 및 `xrt_coreutil.lib`)
+- **(선택) 커스텀 `.xclbin` 빌드 환경:** WSL2 `Ubuntu-24.04` + `mlir-aie` (`amd/IRON`) + Peano (`llvm-aie`)
+
+### 2. 모델 양자화 및 정합성 검증
+원본 HuggingFace 모델을 `Q4NX` 포맷으로 변환합니다.
+
+```powershell
+# 1) Q4NX 변환 (예: artifacts\Raon-1-nano-NPU2 생성)
+python scripts\convert_q4nx.py --model-dir models\Raon-1-nano --out-dir artifacts\Raon-1-nano-NPU2
+
+# 2) 양자화 무결성 및 토크나이저 검증
+python scripts\verify_q4nx.py --model-dir models\Raon-1-nano --q4nx-dir artifacts\Raon-1-nano-NPU2
+python scripts\verify_tokenizer.py --model-dir artifacts\Raon-1-nano-NPU2
+```
+
+### 3. (선택) 커스텀 `.xclbin` 빌드 (WSL2)
+커스텀 커널을 직접 빌드해 `build/bundle/xclbins/`에 배치하면 최고 성능이 활성화됩니다. (미배치 시에도 FLM 내장 `mm_rtm2_glu.xclbin` + CPU AVX-512로 정상 실행됩니다.)
+
+```bash
+# WSL2 Ubuntu-24.04 환경 (mlir-aie / Peano / xclbinutil 활성화 상태)
+make -C kernels/raon_decode_gemv bitstream
+make -C kernels/raon_mla_prefill bitstream
+# 생성된 .xclbin 파일을 build/bundle/xclbins/ 아래에 복사
+```
+
+### 4. C++ 엔진 및 FLM 플러그인 빌드 (Windows x64 Native Tools 프롬프트)
+
+```powershell
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+```
+
+빌드가 완료되면 `build\raon_core_test.exe`와 `build\bundle\`(`raon_model_extension.dll`, `extension.json`, `catalog.json`)가 생성됩니다.
+
+### 5. 단위 테스트 및 벤치마크 실행
+
+```powershell
+# 오라클 덤프 생성 (최초 1회)
+python scripts\dump_oracle.py --model-dir models\Raon-1-nano --out-dir artifacts\oracle
+
+# 전체 NPU 정합성 테스트 + 속도 벤치마크
+.\build\raon_core_test.exe artifacts\Raon-1-nano-NPU2 artifacts\oracle\summary_bf16.json artifacts\oracle\cpp_out ^
+  --npu "<FLM_INSTALL_DIR>\xclbins\D3-Edge-NPU2\mm_rtm2_glu.xclbin" ^
+  --decode-gemv build\bundle\xclbins\raon_decode_gemv.xclbin ^
+  --mla-prefill build\bundle\xclbins\raon_mla_prefill.xclbin ^
+  --bench
+```
+
+### 6. 라이브 OpenAI 호환 서버 실행 (`flm.exe`)
+
+```powershell
+$env:FLM_MODEL_PATH = (Resolve-Path "artifacts\flm_home").Path
+flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --port 52629 --ctx-len 8192
+```
+
+> `artifacts\flm_home\models\Raon-1-nano-NPU2` 경로에 변환된 모델 디렉터리가 위치해야 합니다.
+
+```bash
+curl http://127.0.0.1:52629/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"raon1-nano:3.1b","messages":[{"role":"user","content":"한국의 수도는 어디인가요?"}],"max_tokens":64}'
+```
+
+---
+
+## 저장소 구조 및 기술 문서
 
 ```text
 Raon-1-nano-npu/
+├── CMakeLists.txt
 ├── README.md
 ├── LICENSE
-├── .gitignore
-├── .gitattributes
+├── src/
+│   ├── core/                              # 런타임 중립 C++20 추론 엔진
+│   │   ├── avx512_math.hpp                #   공용 AVX-512 초월함수·BF16/I8 프리미티브
+│   │   ├── bf16_math.hpp                  #   스칼라/공통 BF16 및 헬메르트 수학
+│   │   ├── cpu_linear_executor.cpp        #   8-토큰 레지스터 블록 Q8/BF16 GEMM
+│   │   ├── xrt_linear_executor.cpp/.hpp   #   XRT NPU 오프로드 및 부분 BO 동기화
+│   │   ├── raon_model.cpp/.hpp            #   RDA(WY)/MLA/mHC/PLE 그래프 및 스냅샷
+│   │   ├── raon_q4nx.cpp/.hpp             #   Q4NX mmap 로더
+│   │   └── thread_pool.hpp                #   고정 스레드 풀
+│   └── extension/                         # FastFlowLM C ABI v1 플러그인
+│       ├── raon_extension.cpp             #   백엔드/xclbin 디스커버리·생명주기 바인딩
+│       ├── raon_frontend.cpp/.hpp         #   토크나이저 + qwen_xml 채팅 템플릿 어댑터
+│       ├── extension.json
+│       └── catalog.json
+├── kernels/                               # 커스텀 amd/IRON + Peano NPU 커널 소스
+│   ├── raon_lm_head_q8/                   #   단독 Q8_NPU 259K lm_head GEMV 커널
+│   ├── raon_decode_gemv/                  #   통합 디코드 (Q4_K GEMV + 체인 MLP + lm_head)
+│   └── raon_mla_prefill/                  #   Raon 전용 Unabsorbed MLA FlashAttention
+├── scripts/                               # Q4NX 변환·오라클 덤프·검증 스크립트
+├── tests/
+│   └── test_raon_core.cpp                 # C++ 정합성·체크포인트·스트레스·벤치마크 스위트
 └── docs/
-    ├── 01-research-baseline.md          # 기초 기술 조사 보고서 (아키텍처·하드웨어·생태계·양자화·루프라인)
-    └── 02-architecture-and-roadmap.md   # 소스 검증 기반 상세 설계 및 구현 로드맵
+    ├── 01-research-baseline.md            # 기초 기술 조사 (아키텍처·루프라인)
+    ├── 02-architecture-and-roadmap.md     # 상세 설계 및 Phase 0~3 로드맵
+    ├── 03-phase25-profiling-report.md     # Phase 2.5 단계별 프로파일링 분석
+    └── 04-phase3-custom-kernel-plan.md    # Phase 3 커스텀 커널 계획 및 M1~M4 실측 기록
 ```
 
-- [기초 기술 조사 보고서 (`docs/01-research-baseline.md`)](docs/01-research-baseline.md)
-- [상세 아키텍처 설계 및 로드맵 (`docs/02-architecture-and-roadmap.md`)](docs/02-architecture-and-roadmap.md)
+---
+
+## 향후 로드맵 (v2 계획)
+
+1. **최대 컨텍스트 (`262,144` / 256K 토큰) 완전 지원:** Split-KV 온라인 소프트맥스 기반 `raon_mla_prefill` v2 확장으로 XRT 단일 BO 크기 및 Shim DMA 64K 한계를 해소하고, Shared-KV 타일링으로 256K 디코드 대역폭 최적화.
+2. **`aie2p-launchlib` 컨트롤 패킷 스위칭:** 단일 `hw_context` 내 워밍 스위치(`~2.3 ms → ~0.09 ms`)를 도입해 장문 Split-KV 전환 오버헤드 제거.
 
 ---
 
@@ -75,4 +223,4 @@ Raon-1-nano-npu/
 - **원본 모델:** [KRAFTON/Raon-1-nano](https://huggingface.co/KRAFTON/Raon-1-nano) (Apache 2.0)
 - **추론 런타임 & SDK:** [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM) (MIT / FLM Binary License), [ROCm/FastFlow-SDK](https://github.com/ROCm/FastFlow-SDK) (MIT)
 - **NPU 컴파일러 & 연산자:** [amd/IRON](https://github.com/amd/IRON) (Apache 2.0)
-- **커뮤니티/참조 구현:** [krafton-ai/llama.cpp (`raon-1-nano` 브랜치)](https://github.com/krafton-ai/llama.cpp)
+- **참조 구현:** [krafton-ai/llama.cpp (`raon-1-nano` 브랜치)](https://github.com/krafton-ai/llama.cpp)
