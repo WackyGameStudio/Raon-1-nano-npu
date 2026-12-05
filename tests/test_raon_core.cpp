@@ -150,6 +150,84 @@ bool run_npu_gemm_unit_tests(
               << npu_exec.npu_dispatch_count() << ")\n";
     return true;
 }
+
+bool run_lm_head_unit_test(
+    const std::filesystem::path& model_dir,
+    const std::string& mm_xclbin_path,
+    const std::string& lm_head_xclbin_path) {
+    raon::Q4NXReader q4nx;
+    q4nx.open((model_dir / "model.q4nx").string());
+    if (!q4nx.has("lm_head.weight")) {
+        std::cout << "[SKIP] lm_head NPU test (lm_head.weight not found)\n";
+        return true;
+    }
+    const raon::Q8NpuView w = q4nx.get_q8_npu("lm_head.weight");
+
+    raon::FixedThreadPool pool(8);
+    raon::CpuAvx512LinearExecutor cpu_exec(pool);
+
+    raon::XrtExecutorConfig cfg;
+    cfg.mm_xclbin_path = mm_xclbin_path;
+    cfg.lm_head_xclbin_path = lm_head_xclbin_path;
+    cfg.npu_min_tokens = 16;
+    raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
+    if (!npu_exec.is_lm_head_npu_active()) {
+        std::cerr << "FAIL: is_lm_head_npu_active() returned false\n";
+        return false;
+    }
+    npu_exec.prepare_q8_npu_weight(w);
+
+    std::mt19937 rng(20261205);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<raon::bf16_t> x(w.cols);
+    std::vector<raon::bf16_t> y_cpu(w.rows);
+    std::vector<raon::bf16_t> y_npu(w.rows);
+
+    for (int trial = 0; trial < 4; ++trial) {
+        double sq = 0.0;
+        std::vector<float> xf(w.cols);
+        for (size_t i = 0; i < w.cols; ++i) {
+            xf[i] = dist(rng);
+            sq += static_cast<double>(xf[i]) * xf[i];
+        }
+        const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / w.cols) + 1e-6f);
+        for (size_t i = 0; i < w.cols; ++i) {
+            x[i] = raon::f32_to_bf16_rne(xf[i] * inv_rms);
+        }
+
+        const auto tc0 = std::chrono::steady_clock::now();
+        cpu_exec.linear_q8_npu(x.data(), w, y_cpu.data(), 1);
+        const auto tc1 = std::chrono::steady_clock::now();
+
+        if (trial == 0) {
+            // Warmup once so timing reflects steady-state dispatch.
+            npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+        }
+        const auto tn0 = std::chrono::steady_clock::now();
+        npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+        const auto tn1 = std::chrono::steady_clock::now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+        const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), w.rows);
+        const size_t arg_cpu = argmax_bf16(y_cpu.data(), w.rows);
+        const size_t arg_npu = argmax_bf16(y_npu.data(), w.rows);
+        std::cout << "  [NPU LM_HEAD trial=" << trial << "] cos=" << cos
+                  << " argmax=" << arg_npu << " (cpu=" << arg_cpu << ")"
+                  << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+        if (cos < 0.999) {
+            std::cerr << "FAIL: NPU lm_head parity cosine < 0.999 at trial=" << trial << "\n";
+            return false;
+        }
+        if (arg_cpu != arg_npu) {
+            std::cerr << "FAIL: NPU lm_head argmax mismatch at trial=" << trial
+                      << " cpu=" << arg_cpu << " npu=" << arg_npu << "\n";
+            return false;
+        }
+    }
+    std::cout << "[PASS] Direct NPU vs CPU Q8_NPU lm_head unit parity\n";
+    return true;
+}
 #endif
 
 }  // namespace
@@ -159,7 +237,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--bench]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--bench]\n";
         return 1;
     }
 
@@ -167,12 +245,15 @@ int main(int argc, char** argv) {
     const std::filesystem::path summary_path = argv[2];
     const std::filesystem::path out_dir = argv[3];
     std::string mm_xclbin_path;
+    std::string lm_head_xclbin_path;
     bool run_bench = false;
 
     for (int i = 4; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--npu" && i + 1 < argc) {
             mm_xclbin_path = argv[++i];
+        } else if (arg == "--lm-head" && i + 1 < argc) {
+            lm_head_xclbin_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
         }
@@ -195,6 +276,12 @@ int main(int argc, char** argv) {
         if (!run_npu_gemm_unit_tests(model_dir, mm_xclbin_path)) {
             return 10;
         }
+        if (!lm_head_xclbin_path.empty()) {
+            std::cout << "Running direct NPU vs CPU Q8_NPU lm_head test...\n";
+            if (!run_lm_head_unit_test(model_dir, mm_xclbin_path, lm_head_xclbin_path)) {
+                return 11;
+            }
+        }
     }
 #endif
 
@@ -205,6 +292,7 @@ int main(int argc, char** argv) {
     if (!mm_xclbin_path.empty()) {
         raon::XrtExecutorConfig xcfg;
         xcfg.mm_xclbin_path = mm_xclbin_path;
+        xcfg.lm_head_xclbin_path = lm_head_xclbin_path;
         xcfg.npu_min_tokens = 16;
         model.set_linear_executor(
             std::make_unique<raon::XrtNpuLinearExecutor>(model.thread_pool(), xcfg));
@@ -213,7 +301,9 @@ int main(int argc, char** argv) {
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
     const bool npu_active = model.linear_executor()->is_npu_active();
-    std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false") << ")\n";
+    const bool lm_head_npu_active = model.linear_executor()->is_lm_head_npu_active();
+    std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
+              << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false") << ")\n";
 
     // 1. Prefill full prompt & trace last-token layers
     std::unordered_map<std::string, std::vector<float>> traced;
@@ -522,6 +612,7 @@ int main(int argc, char** argv) {
 
     nlohmann::json out_meta = {
         {"npu_active", npu_active},
+        {"lm_head_npu_active", lm_head_npu_active},
         {"npu_prefill_dispatches", disp_prefill},
         {"top1_id", top1_pre},
         {"prefill_ms", pre_ms},

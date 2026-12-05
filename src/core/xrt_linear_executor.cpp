@@ -246,6 +246,100 @@ void build_dequant_mm_rtm_seq(
     seq->cmds2seq();
 }
 
+constexpr uint32_t kLmHeadDin = 1536;
+constexpr uint32_t kLmHeadMPerCol = 128;
+constexpr uint32_t kLmHeadMPerRound = kLmHeadMPerCol * kColumns;
+constexpr uint32_t kLmHeadVocabPadded = 260096;
+
+void reorder_q8_npu_lm_head(uint8_t* dst, const Q8NpuView& w, size_t dout_pad) noexcept {
+    const size_t p_valid = w.p_blocks;
+    const size_t p_pad = dout_pad / kQ4nxRows;
+    const size_t q = w.q_blocks;
+    const auto* src = reinterpret_cast<const uint8_t*>(w.data);
+    constexpr size_t block_bytes = kQ8NpuBlockBytes;
+    size_t offset = 0;
+
+    for (size_t r = 0; r < p_pad; r += 4) {
+        for (size_t half = 0; half < 2; ++half) {
+            for (size_t c = 0; c < q; ++c) {
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = r + half * 2 + i;
+                    if (row < p_valid) {
+                        const size_t src_idx = (row * q + c) * block_bytes;
+                        std::memcpy(dst + offset, src + src_idx, block_bytes);
+                    } else {
+                        std::memset(dst + offset, 0, block_bytes);
+                    }
+                    offset += block_bytes;
+                }
+            }
+        }
+    }
+}
+
+void build_lm_head_q8_seq(npu_sequence* seq, uint32_t din, uint32_t dout_pad) {
+    static constexpr npu_tiles kIT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    constexpr int kXPktId = 0;
+    constexpr int kWPktId = 1;
+    constexpr uint32_t kBf16PerWBlock = static_cast<uint32_t>(kQ8NpuBlockBytes / 2);
+
+    const uint32_t k_blocks = din / static_cast<uint32_t>(kQ4nxCols);
+    const uint32_t rounds = dout_pad / kLmHeadMPerRound;
+    const uint32_t w_per_stream = 2 * k_blocks * kBf16PerWBlock;
+    const uint32_t w_per_col = 2 * w_per_stream;
+    const uint32_t w_per_round = kColumns * w_per_col;
+
+    seq->clear_cmds();
+
+    // Pre-normalized activation broadcast from IT0 MM2S ch 0 (pkt 0).
+    seq->npu_dma_memcpy_nd(
+        sizeof(uint16_t), 2, MM2S, kIT[0], static_cast<npu_bd_id>(bd_0), it_channel_0,
+        {0, 0, 0, 0}, {1, 1, 1, din}, {0, 0, 0, 1},
+        kXPktId, 0, false, aggressive_cache);
+
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const int bd_offset = static_cast<int>((r % 4) * 3);
+        const npu_bd_id y_bd = static_cast<npu_bd_id>(bd_1 + bd_offset);
+        const npu_bd_id wa_bd = static_cast<npu_bd_id>(bd_2 + bd_offset);
+        const npu_bd_id wb_bd = static_cast<npu_bd_id>(bd_3 + bd_offset);
+
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            const uint32_t y_offset = r * kLmHeadMPerRound + col * kLmHeadMPerCol;
+            const uint32_t w_offset = r * w_per_round + col * w_per_col;
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 0, S2MM, kIT[col], y_bd, it_channel_0,
+                {0, 0, 0, y_offset}, {1, 1, 1, kLmHeadMPerCol}, {0, 0, 0, 1},
+                -1, 0, true, aggressive_cache);
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], wa_bd, it_channel_1,
+                {0, 0, 0, w_offset}, {1, 1, 1, w_per_stream}, {0, 0, 0, 1},
+                -1, 0, false, aggressive_cache);
+
+            const int wb_pkt = (col == 0) ? kWPktId : -1;
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], wb_bd, it_channel_0,
+                {0, 0, 0, w_offset + w_per_stream}, {1, 1, 1, w_per_stream}, {0, 0, 0, 1},
+                wb_pkt, 0, false, aggressive_cache);
+        }
+
+        if (r > 2) {
+            for (uint32_t col = 0; col < kColumns; ++col) {
+                seq->npu_dma_wait(kIT[col], S2MM, it_channel_0);
+            }
+        }
+    }
+
+    const uint32_t drain = std::min<uint32_t>(rounds, 3);
+    for (uint32_t d = 0; d < drain; ++d) {
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            seq->npu_dma_wait(kIT[col], S2MM, it_channel_0);
+        }
+    }
+    seq->cmds2seq();
+}
+
 void interleave_q4k_weights_2rows(uint8_t* dst, const Q4KView& w, size_t dout_pad) noexcept {
     const size_t p_valid = w.p_blocks;
     const size_t p_pad = dout_pad / kQ4nxRows;
@@ -312,6 +406,13 @@ struct XrtNpuLinearExecutor::Impl {
     std::unique_ptr<xrt::device> device;
     std::unique_ptr<npu_xclbin_manager> xclbin_mgr;
     npu_app_manager* mm_mgr = nullptr;
+    npu_app_manager* lm_head_mgr = nullptr;
+    bool lm_head_enabled = false;
+    bool lm_head_ready = false;
+    uint32_t lm_head_din = 0;
+    uint32_t lm_head_vocab_valid = 0;
+    uint32_t lm_head_vocab_pad = 0;
+    const int8_t* lm_head_w_ptr = nullptr;
 
     buffer<uint16_t> shared_bo_x;
     buffer<uint16_t> shared_bo_y;
@@ -341,6 +442,12 @@ struct XrtNpuLinearExecutor::Impl {
     std::map<ShapeKey, npu_app> apps;
     std::unordered_map<const int8_t*, PreparedWeight> weights;
     std::unordered_map<const int8_t*, PreparedWeight> glu_weights;
+
+    npu_app lm_head_app;
+    buffer<uint16_t> lm_head_bo_x;
+    buffer<uint16_t> lm_head_bo_y;
+    buffer<uint8_t> lm_head_bo_w;
+    xrt::run lm_head_run;
 
     Impl(FixedThreadPool& pool, const XrtExecutorConfig& cfg)
         : cpu_fallback(pool), npu_min_tokens(cfg.npu_min_tokens) {
@@ -380,6 +487,17 @@ struct XrtNpuLinearExecutor::Impl {
         shared_bo_y.memset(0);
         shared_bo_x.sync_to_device();
         shared_bo_y.sync_to_device();
+
+        if (!cfg.lm_head_xclbin_path.empty()) {
+            lm_head_mgr = xclbin_mgr->register_xclbin(cfg.lm_head_xclbin_path);
+            lm_head_bo_x = lm_head_mgr->create_bo_buffer<uint16_t>(kLmHeadDin);
+            lm_head_bo_y = lm_head_mgr->create_bo_buffer<uint16_t>(kLmHeadVocabPadded);
+            lm_head_bo_x.memset(0);
+            lm_head_bo_y.memset(0);
+            lm_head_bo_x.sync_to_device();
+            lm_head_bo_y.sync_to_device();
+            lm_head_enabled = true;
+        }
 
         enabled = true;
     }
@@ -447,6 +565,70 @@ struct XrtNpuLinearExecutor::Impl {
         auto [inserted, _] = table.emplace(w.data, std::move(pw));
         get_or_build_run(inserted->second, kDesiredM);
         return &inserted->second;
+    }
+
+    bool prepare_lm_head_locked(const Q8NpuView& w) {
+        if (!lm_head_enabled || !w.data || w.cols != kLmHeadDin || w.rows == 0 ||
+            (w.rows % kQ4nxRows) != 0) {
+            return false;
+        }
+        const uint32_t vocab_pad = static_cast<uint32_t>(round_up(w.rows, kLmHeadMPerRound));
+        if (vocab_pad > kLmHeadVocabPadded) {
+            return false;
+        }
+        if (lm_head_ready && lm_head_w_ptr == w.data &&
+            lm_head_vocab_valid == w.rows && lm_head_vocab_pad == vocab_pad) {
+            return true;
+        }
+
+        const size_t p_pad = vocab_pad / kQ4nxRows;
+        const size_t bo_bytes = p_pad * w.q_blocks * kQ8NpuBlockBytes;
+        lm_head_bo_w = lm_head_mgr->create_bo_buffer<uint8_t>(bo_bytes);
+        reorder_q8_npu_lm_head(lm_head_bo_w.data(), w, vocab_pad);
+        lm_head_bo_w.sync_to_device();
+
+        lm_head_app = lm_head_mgr->create_app();
+        build_lm_head_q8_seq(lm_head_app.seq(), static_cast<uint32_t>(w.cols), vocab_pad);
+        lm_head_run = lm_head_app.create_run(lm_head_bo_y, lm_head_bo_w, lm_head_bo_x);
+
+        lm_head_din = static_cast<uint32_t>(w.cols);
+        lm_head_vocab_valid = static_cast<uint32_t>(w.rows);
+        lm_head_vocab_pad = vocab_pad;
+        lm_head_w_ptr = w.data;
+        lm_head_ready = true;
+        return true;
+    }
+
+    void execute_lm_head_decode(const bf16_t* x, bf16_t* y) {
+        using clock = std::chrono::steady_clock;
+        timed_npu_calls += 1;
+
+        const auto t0 = clock::now();
+        auto* bo_x = reinterpret_cast<bf16_t*>(lm_head_bo_x.data());
+        std::memcpy(bo_x, x, static_cast<size_t>(lm_head_din) * sizeof(bf16_t));
+        const size_t x_sync_bytes = std::min<size_t>(
+            lm_head_bo_x.bo().size(),
+            round_up(static_cast<size_t>(lm_head_din) * sizeof(bf16_t), 4096));
+        lm_head_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+        const auto t1 = clock::now();
+
+        lm_head_run.start();
+        flm::npu::wait_for_completion(lm_head_run, "raon_lm_head_q8");
+        dispatch_count.fetch_add(1, std::memory_order_relaxed);
+        timed_dispatches += 1;
+        const auto t2 = clock::now();
+
+        const size_t y_sync_bytes = std::min<size_t>(
+            lm_head_bo_y.bo().size(),
+            round_up(static_cast<size_t>(lm_head_vocab_valid) * sizeof(bf16_t), 4096));
+        lm_head_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+        const auto* bo_y = reinterpret_cast<const bf16_t*>(lm_head_bo_y.data());
+        std::memcpy(y, bo_y, static_cast<size_t>(lm_head_vocab_valid) * sizeof(bf16_t));
+        const auto t3 = clock::now();
+
+        h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 
     void execute_prepared(PreparedWeight& pw, const bf16_t* x, bf16_t* y, size_t m_tokens) {
@@ -523,12 +705,21 @@ void XrtNpuLinearExecutor::prepare_q4k_swiglu_weight(const Q4KView& w) {
     }
 }
 
+void XrtNpuLinearExecutor::prepare_q8_npu_weight(const Q8NpuView& w) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->prepare_lm_head_locked(w);
+}
+
 bool XrtNpuLinearExecutor::is_npu_active() const noexcept {
     return impl_->enabled;
 }
 
 bool XrtNpuLinearExecutor::supports_fused_swiglu() const noexcept {
     return impl_->enabled && impl_->has_rtm_glu;
+}
+
+bool XrtNpuLinearExecutor::is_lm_head_npu_active() const noexcept {
+    return impl_->enabled && impl_->lm_head_enabled;
 }
 
 uint64_t XrtNpuLinearExecutor::npu_dispatch_count() const noexcept {
@@ -601,6 +792,15 @@ void XrtNpuLinearExecutor::linear_q4k_swiglu(
 
 void XrtNpuLinearExecutor::linear_q8_npu(
     const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) {
+    if (impl_->lm_head_enabled && m_tokens == 1 && w.cols == kLmHeadDin &&
+        w.rows <= kLmHeadVocabPadded) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->prepare_lm_head_locked(w)) {
+            impl_->execute_lm_head_decode(x, y);
+            return;
+        }
+    }
+    impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
     impl_->cpu_fallback.linear_q8_npu(x, w, y, m_tokens);
 }
 

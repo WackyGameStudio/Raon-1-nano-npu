@@ -116,3 +116,34 @@ After Phase 3A, NPU linear GEMMs at `L = 512` (`161.6 ms`, 13.8%) and `L = 4096`
 1. **`mla_attn` (`L = 4096`: `7,194.9 ms`, 47.2%)** → Custom `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`).
 2. **`rda_core` (`L = 512`: `408.9 ms`, 34.9% / `L = 4096`: `3,255.3 ms`, 21.4%)** → Custom `raon_rda_wy_prefill.xclbin`.
 3. **`ple_gate` (`L = 512`: `279.3 ms`, 23.8% / `L = 4096`: `2,222.6 ms`, 14.6%) + `M = 1` Decode (`18.4–22.9 tok/s`)** → Custom `raon_lm_head_q8.xclbin` + `Q4_K` GEMV + `mhc`/`ple` fusion.
+
+---
+
+## 5. Track 3B Milestone 1 Results: Custom `raon_lm_head_q8.xclbin`
+
+Built natively via WSL2 `Ubuntu-24.04` using pinned `mlir-aie` (`4143812c93bf205250a9b762fb09147410e87558`), Peano `llvm-aie==22.0.0.2026090201+a36c62b9`, and standalone `xclbinutil` (`XRT 2.29.0`) from `kernels/raon_lm_head_q8/`, targeting `npu2` (`8` columns × `4` cores = `32` cores, `MODEL_DIM=1536`, `VOCAB_SIZE=259840`, padded `260096` / `254` rounds, pre-normalized `BF16` activation `x_ty=(1536, 1)`, `Q8_NPU` weights).
+
+### 5.1 Toolchain & Bitstream Build
+- **Kernel & IRON Graph (`kernels/raon_lm_head_q8/`):** Compiled cleanly to `raon_lm_head_q8.xclbin` (`101 KB`) and staged to `build/bundle/xclbins/raon_lm_head_q8.xclbin`.
+- **Host Integration:** `XrtNpuLinearExecutor` (`prepare_q8_npu_weight`, `linear_q8_npu`, `is_lm_head_npu_active`), `RaonModel::prepare_weights_for_executor()`, and `src/extension/raon_extension.cpp` auto-discover `raon_lm_head_q8.xclbin` alongside `mm_rtm2_glu.xclbin`.
+
+### 5.2 Direct Unit Parity & End-to-End Verification (`raon_core_test.exe --bench` + Live `flm.exe serve`)
+- **Direct 4-Trial `lm_head` Parity (`NPU Q8_NPU` vs `CPU AVX-512`):**
+  - Trial 0: `cos = 0.999992`, `argmax = 9770 (cpu=9770)`, `npu = 6.82 ms` vs `cpu = 8.57 ms`
+  - Trial 1: `cos = 0.999992`, `argmax = 153950 (cpu=153950)`, `npu = 6.50 ms` vs `cpu = 9.22 ms`
+  - Trial 2: `cos = 0.999992`, `argmax = 14439 (cpu=14439)`, `npu = 6.64 ms` vs `cpu = 8.52 ms`
+  - Trial 3: `cos = 0.999992`, `argmax = 110929 (cpu=110929)`, `npu = 7.98 ms` vs `cpu = 10.44 ms`
+- **Full Suite (`ALL RAON_CORE C++ TESTS PASSED`):**
+  - `npu_active=true`, `lm_head_npu_active=true`, prefill `top1 = 171038 == oracle`, `checkpoint()/restore()` bit-exact, `prefill(N-1)+forward(1)` `cos = 0.998166`, **312 consecutive NPU launches** PASS (`cpu_fb = 0`).
+  - `DECODE 32tok @ctx=512`: `20.80 tok/s` (`1538.75 ms`, `lm = 204.55 ms` = **`6.39 ms/tok`**, up from Phase 3A CPU `lm_head` decode baseline `18.40 tok/s`, **+13.0%**). Short 23-tok greedy decode: **`24.63 tok/s`** (`933.75 ms`).
+  - Prefill benchmarks (`L = 512`: `438.05 tok/s` / `1168.81 ms`; `L = 2048`: `350.70 tok/s` / `5839.72 ms`; `L = 4096`: `276.80 tok/s` / `14797.5 ms`).
+- **Live `flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --ctx-len 8192`:**
+  - Startup verified: `[raon1-nano-npu] XRT NPU offload active (mm.xclbin: mm_rtm2_glu.xclbin, lm_head: raon_lm_head_q8.xclbin)`.
+  - `short_ko` (`20 prompt -> 12 tok`): `"한국의 수도는 서울입니다."`, decode **`22.18 tok/s`**.
+  - `long_200plus` (`30 prompt -> 256 tok`): coherent Korean technical Markdown explanation, prefill `224.57 tok/s`, decode **`20.87 tok/s`**.
+  - `352-tok` Korean prefill (`32 gen tok`): prefill **`420.06 tok/s`**, decode **`19.23 tok/s`**.
+
+### 5.3 Next Track 3B Milestones
+1. **Custom Kernel 1b — `Q4_K` Decode GEMV (`mlp`, `rda_proj`, `mla_proj`):** Currently accounting for `~1,041 ms` (`67.7%`) of `decode_32_at_512` (`mlp = 661.9 ms`, `rda_proj = 274.9 ms`, `mla_proj = 104.3 ms`); moving decode projections to NPU lifts decode from `20.8–24.6 tok/s` toward **35–45+ tok/s**.
+2. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`):** Targets the `6.84 s` (`46.2%`) `mla_attn` bottleneck at `L = 4096`.
+3. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`C=16` WY Vector-Decay):** Targets the `3.27 s` (`22.1%`) `rda_core` bottleneck at `L = 4096`.

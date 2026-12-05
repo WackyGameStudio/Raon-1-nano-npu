@@ -295,6 +295,11 @@ void RaonModel::set_linear_executor(std::unique_ptr<ILinearExecutor> executor) {
 void RaonModel::prepare_weights_for_executor() {
     if (!linear_ || !loaded_) return;
     linear_->prepare_q4k_weight(ple_emb_proj_);
+    if (lm_head_is_q8_) {
+        linear_->prepare_q8_npu_weight(lm_head_q8_);
+    } else {
+        linear_->prepare_q4k_weight(lm_head_q4k_);
+    }
     const bool fused_glu = linear_->supports_fused_swiglu();
     for (const auto& lw : layers_) {
         if (fused_glu) {

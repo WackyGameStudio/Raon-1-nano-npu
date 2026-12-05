@@ -1,6 +1,7 @@
 # Build outputs
 build/
 build-hrx/
+kernels/*/build/
 out/
 dist/
 target/

@@ -28,8 +28,14 @@ public:
     /// Optional hook to pre-pack / upload Q4_K weight buffers to device memory.
     virtual void prepare_q4k_weight(const Q4KView& /*w*/) {}
 
+    /// Optional hook to pre-pack / upload Q8_NPU weight buffers (e.g., lm_head) to device memory.
+    virtual void prepare_q8_npu_weight(const Q8NpuView& /*w*/) {}
+
     /// True if hardware NPU offload is active on this executor.
     virtual bool is_npu_active() const noexcept { return false; }
+
+    /// True if LM head (`Q8_NPU` GEMV) is hardware-accelerated on NPU.
+    virtual bool is_lm_head_npu_active() const noexcept { return false; }
 
     /// Total number of NPU kernel dispatches executed so far.
     virtual uint64_t npu_dispatch_count() const noexcept { return 0; }

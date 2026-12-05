@@ -107,6 +107,27 @@ std::string resolve_mm_xclbin(const flm_backend_create_context_v1& ctx) {
     return {};
 }
 
+std::string resolve_lm_head_xclbin(const flm_backend_create_context_v1& ctx) {
+    namespace fs = std::filesystem;
+    if (const char* env_xclbin = std::getenv("RAON_LM_HEAD_XCLBIN"); env_xclbin && *env_xclbin) {
+        std::error_code ec;
+        if (fs::is_regular_file(env_xclbin, ec)) return env_xclbin;
+    }
+    const fs::path ext_root(to_string(ctx.extension_root));
+    const fs::path asset_root(to_string(ctx.asset_root));
+    const fs::path candidates[] = {
+        ext_root.empty() ? fs::path{} : (ext_root / "xclbins" / "raon_lm_head_q8.xclbin"),
+        asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "raon_lm_head_q8.xclbin"),
+    };
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (!p.empty() && fs::is_regular_file(p, ec)) {
+            return p.lexically_normal().string();
+        }
+    }
+    return {};
+}
+
 class RaonBackend {
 public:
     explicit RaonBackend(const flm_backend_create_context_v1& ctx) {
@@ -115,14 +136,17 @@ public:
         model_.load(model_path, max_ctx);
 
         std::string resolved_xclbin;
+        std::string resolved_lm_head_xclbin;
 #ifdef RAON_HAS_XRT
         if (ctx.runtime_device_handle != nullptr &&
             ctx.npu_runtime == FLM_MODEL_EXTENSION_NPU_RUNTIME_XRT) {
             resolved_xclbin = resolve_mm_xclbin(ctx);
+            resolved_lm_head_xclbin = resolve_lm_head_xclbin(ctx);
             if (!resolved_xclbin.empty()) {
                 raon::XrtExecutorConfig xcfg;
                 xcfg.borrowed_xcl_handle = ctx.runtime_device_handle;
                 xcfg.mm_xclbin_path = resolved_xclbin;
+                xcfg.lm_head_xclbin_path = resolved_lm_head_xclbin;
                 xcfg.npu_min_tokens = 16;
                 xcfg.enable_preemption = (ctx.enable_preemption != 0);
                 model_.set_linear_executor(
@@ -132,8 +156,13 @@ public:
 #endif
         if (model_.linear_executor()->is_npu_active()) {
             const std::filesystem::path xp(resolved_xclbin);
+            const std::filesystem::path lhp(resolved_lm_head_xclbin);
             std::cout << "[raon1-nano-npu] XRT NPU offload active (mm.xclbin: "
-                      << xp.filename().string() << ")" << std::endl;
+                      << xp.filename().string()
+                      << (model_.linear_executor()->is_lm_head_npu_active()
+                              ? (", lm_head: " + lhp.filename().string())
+                              : "")
+                      << ")" << std::endl;
         } else {
             std::cout << "[raon1-nano-npu] XRT NPU offload inactive (CPU AVX-512 fallback)"
                       << std::endl;

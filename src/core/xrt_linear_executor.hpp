@@ -17,6 +17,9 @@ struct XrtExecutorConfig {
     /// Path to FastFlowLM `dequant_mm_512x512x512` `mm.xclbin` bitstream.
     std::string mm_xclbin_path;
 
+    /// Optional path to custom Raon `raon_lm_head_q8.xclbin` bitstream (`Q8_NPU`, D=1536).
+    std::string lm_head_xclbin_path;
+
     /// Minimum token batch M to dispatch on NPU (`m_tokens < npu_min_tokens`
     /// falls back to CpuAvx512LinearExecutor). Can be overridden at runtime via
     /// the `RAON_NPU_MIN_M` environment variable (`0` disables NPU offload).
@@ -44,8 +47,10 @@ public:
 
     void prepare_q4k_weight(const Q4KView& w) override;
     void prepare_q4k_swiglu_weight(const Q4KView& w) override;
+    void prepare_q8_npu_weight(const Q8NpuView& w) override;
 
     bool is_npu_active() const noexcept override;
+    bool is_lm_head_npu_active() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
     NpuTimingStats npu_timing_stats() const noexcept override;
