@@ -107,6 +107,10 @@ void qmm(
 
     alignas(aie::vector_decl_align) float y_acc[QXNX_ROW_BLOCK_SIZE];
     alignas(aie::vector_decl_align) float gate_acc[QXNX_ROW_BLOCK_SIZE];
+#if !defined(__chess__)
+    __attribute__((section(".bss")))
+#endif
+    alignas(aie::vector_decl_align) static float mla_o_acc[4 * 512];
 
     _lock_acquire(x_cons_lock);
 
@@ -204,7 +208,7 @@ void qmm(
                 _lock_release(y_cons_lock);
             }
         }
-    } else {
+    } else if (mode == 2) {
         // mode == 2: Q8_NPU packed into 2 x 4736 B slots per 32x256 block.
         alignas(aie::vector_decl_align) bf16 scales_hi[128];
 
@@ -239,6 +243,153 @@ void qmm(
             copy_y<QXNX_ROW_BLOCK_SIZE>(y_using, y_acc);
             _lock_release(y_cons_lock);
         }
+        aie::set_rounding(aie::rounding_mode::floor);
+    } else if (mode == 3) {
+        // mode == 3: Absorbed MLA decode (4 heads per pass, k_blocks * 4 latent tokens/core).
+        // Streamed KV blocks reuse the exact 4736 B slot: 4 * 576 bf16 tokens + 128 B pad.
+        aie::set_rounding(aie::rounding_mode::conv_even);
+        constexpr int kMlaHeadsPerPass = 4;
+        constexpr int kMlaKvLora = 512;
+        constexpr int kMlaLatentWidth = 576;
+        constexpr float kLog2E = 1.4426950408889634f;
+
+        float softmax_scale = 0.0f;
+        const uint32_t scale_bits = hdr[3];
+        __builtin_memcpy(&softmax_scale, &scale_bits, sizeof(float));
+
+        alignas(aie::vector_decl_align) float m_acc[kMlaHeadsPerPass];
+        alignas(aie::vector_decl_align) float l_acc[kMlaHeadsPerPass];
+        alignas(aie::vector_decl_align) float exp_in[32];
+        alignas(aie::vector_decl_align) bf16 exp_out[32];
+        alignas(aie::vector_decl_align) float m_new_arr[kMlaHeadsPerPass];
+
+        for (int h = 0; h < kMlaHeadsPerPass; ++h) {
+            m_acc[h] = -1.0e30f;
+            l_acc[h] = 0.0f;
+            zero_vectorized<float, kMlaKvLora>(mla_o_acc + h * kMlaKvLora);
+        }
+        zero_vectorized<float, 32>(exp_in);
+
+        for (int k = 0; k < k_blocks; ++k) {
+            _lock_acquire(w_cons_lock);
+            is_w_ping = !is_w_ping;
+            const bf16* kv_blk = reinterpret_cast<const bf16*>(is_w_ping ? w_ping : w_pong);
+            const bf16* k0 = kv_blk + 0 * kMlaLatentWidth;
+            const bf16* k1 = kv_blk + 1 * kMlaLatentWidth;
+            const bf16* k2 = kv_blk + 2 * kMlaLatentWidth;
+            const bf16* k3 = kv_blk + 3 * kMlaLatentWidth;
+
+            // 1. Q . K^T for 4 heads x 4 tokens in this block
+            for (int h = 0; h < kMlaHeadsPerPass; ++h) {
+                const bf16* q_h = x_data + h * kMlaLatentWidth;
+                aie::accum<accfloat, 32> acc0, acc1, acc2, acc3;
+                acc0.from_vector(aie::zeros<float, 32>());
+                acc1.from_vector(aie::zeros<float, 32>());
+                acc2.from_vector(aie::zeros<float, 32>());
+                acc3.from_vector(aie::zeros<float, 32>());
+                AIE_PREPARE_FOR_PIPELINING
+                AIE_LOOP_RANGE(18, 18)
+                for (int r = 0; r < kMlaLatentWidth; r += 32) {
+                    const aie::vector<bf16, 32> qv = aie::load_v<32>(q_h + r);
+                    acc0 = aie::mac(acc0, qv, aie::load_v<32>(k0 + r));
+                    acc1 = aie::mac(acc1, qv, aie::load_v<32>(k1 + r));
+                    acc2 = aie::mac(acc2, qv, aie::load_v<32>(k2 + r));
+                    acc3 = aie::mac(acc3, qv, aie::load_v<32>(k3 + r));
+                }
+                const float s0 = aie::reduce_add(acc0.template to_vector<float>()) * softmax_scale;
+                const float s1 = aie::reduce_add(acc1.template to_vector<float>()) * softmax_scale;
+                const float s2 = aie::reduce_add(acc2.template to_vector<float>()) * softmax_scale;
+                const float s3 = aie::reduce_add(acc3.template to_vector<float>()) * softmax_scale;
+
+                float m_tile = s0 > s1 ? s0 : s1;
+                const float m23 = s2 > s3 ? s2 : s3;
+                if (m23 > m_tile) m_tile = m23;
+                const float m_new = (k == 0 || m_tile > m_acc[h]) ? m_tile : m_acc[h];
+                m_new_arr[h] = m_new;
+                exp_in[h] = (k == 0) ? 0.0f : ((m_acc[h] - m_new) * kLog2E);
+                exp_in[4 + h * 4 + 0] = (s0 - m_new) * kLog2E;
+                exp_in[4 + h * 4 + 1] = (s1 - m_new) * kLog2E;
+                exp_in[4 + h * 4 + 2] = (s2 - m_new) * kLog2E;
+                exp_in[4 + h * 4 + 3] = (s3 - m_new) * kLog2E;
+            }
+
+            // 2. Vectorized exp2 over alpha[0..3] + p[0..3][0..3]
+            for (int blk = 0; blk < 32; blk += 16) {
+                const aie::vector<float, 16> ev = aie::load_v<16>(exp_in + blk);
+                aie::store_v(exp_out + blk, aie::exp2<bf16>(ev));
+            }
+
+            // 3. Online softmax state + O_acc[h][0..511] update
+            for (int h = 0; h < kMlaHeadsPerPass; ++h) {
+                const float m_new = m_new_arr[h];
+                float alpha = 0.0f;
+                if (k > 0) {
+                    alpha = (m_acc[h] == m_new) ? 1.0f : static_cast<float>(exp_out[h]);
+                }
+
+                const bf16 p0 = exp_out[4 + h * 4 + 0];
+                const bf16 p1 = exp_out[4 + h * 4 + 1];
+                const bf16 p2 = exp_out[4 + h * 4 + 2];
+                const bf16 p3 = exp_out[4 + h * 4 + 3];
+                const float sum_p = static_cast<float>(p0) + static_cast<float>(p1) +
+                                    static_cast<float>(p2) + static_cast<float>(p3);
+                l_acc[h] = l_acc[h] * alpha + sum_p;
+                m_acc[h] = m_new;
+
+                float* o_ptr = mla_o_acc + h * kMlaKvLora;
+                const aie::vector<bf16, 32> vp0 = aie::broadcast<bf16, 32>(p0);
+                const aie::vector<bf16, 32> vp1 = aie::broadcast<bf16, 32>(p1);
+                const aie::vector<bf16, 32> vp2 = aie::broadcast<bf16, 32>(p2);
+                const aie::vector<bf16, 32> vp3 = aie::broadcast<bf16, 32>(p3);
+                const aie::vector<float, 32> valpha = aie::broadcast<float, 32>(alpha);
+
+                AIE_PREPARE_FOR_PIPELINING
+                AIE_LOOP_RANGE(16, 16)
+                for (int r = 0; r < kMlaKvLora; r += 32) {
+                    const aie::vector<float, 32> o_cur = aie::load_v<32>(o_ptr + r);
+                    aie::accum<accfloat, 32> acc = aie::mul(o_cur, valpha);
+                    acc = aie::mac(acc, vp0, aie::load_v<32>(k0 + r));
+                    acc = aie::mac(acc, vp1, aie::load_v<32>(k1 + r));
+                    acc = aie::mac(acc, vp2, aie::load_v<32>(k2 + r));
+                    acc = aie::mac(acc, vp3, aie::load_v<32>(k3 + r));
+                    aie::store_v(o_ptr + r, acc.template to_vector<float>());
+                }
+            }
+
+            _lock_release(w_prod_lock);
+        }
+
+        // 4. Normalize each head's latent output and stream 4 * 16 = 64 BF16 chunks (32 elem/round)
+        for (int h = 0; h < kMlaHeadsPerPass; ++h) {
+            const float inv_l = (l_acc[h] > 0.0f) ? (1.0f / l_acc[h]) : 0.0f;
+            const aie::vector<float, 32> vinv = aie::broadcast<float, 32>(inv_l);
+            float* o_ptr = mla_o_acc + h * kMlaKvLora;
+            for (int r = 0; r < kMlaKvLora; r += 32) {
+                aie::accum<accfloat, 32> norm_acc = aie::mul(aie::load_v<32>(o_ptr + r), vinv);
+                aie::store_v(o_ptr + r, norm_acc.template to_vector<float>());
+            }
+            for (int c = 0; c < kMlaKvLora / QXNX_ROW_BLOCK_SIZE; ++c) {
+                _lock_acquire(y_prod_lock);
+                is_y_ping = !is_y_ping;
+                bf16* y_using = is_y_ping ? y_ping : y_pong;
+                copy_y<QXNX_ROW_BLOCK_SIZE>(y_using, o_ptr + c * QXNX_ROW_BLOCK_SIZE);
+                _lock_release(y_cons_lock);
+            }
+        }
+
+        // 5. Final metadata round: FP32 m_acc[0..3] and l_acc[0..3] packed in 32 BF16 (64 bytes)
+        {
+            _lock_acquire(y_prod_lock);
+            is_y_ping = !is_y_ping;
+            bf16* y_using = is_y_ping ? y_ping : y_pong;
+            float* meta = reinterpret_cast<float*>(y_using);
+            for (int h = 0; h < kMlaHeadsPerPass; ++h) {
+                meta[h] = m_acc[h];
+                meta[kMlaHeadsPerPass + h] = l_acc[h];
+            }
+            _lock_release(y_cons_lock);
+        }
+        aie::set_rounding(aie::rounding_mode::floor);
     }
 
     _lock_release(x_prod_lock);

@@ -34,6 +34,10 @@ struct XrtExecutorConfig {
     /// (override at runtime via `RAON_DECODE_NPU_MIN_MB`).
     size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
 
+    /// Minimum `kv_len` to offload Absorbed MLA decode (`mode == 3`) to `raon_decode_gemv.xclbin`
+    /// (override at runtime via `RAON_MLA_DECODE_NPU_MIN_KV`; `0` disables).
+    size_t mla_decode_min_kv = 32768;
+
     /// Minimum token batch M to dispatch on NPU (`m_tokens < npu_min_tokens`
     /// falls back to CpuAvx512LinearExecutor). Can be overridden at runtime via
     /// the `RAON_NPU_MIN_M` environment variable (`0` disables NPU offload).
@@ -68,6 +72,22 @@ public:
     bool is_lm_head_npu_active() const noexcept override;
     bool is_decode_gemv_npu_active() const noexcept override;
     bool is_mla_prefill_npu_active() const noexcept override;
+    bool is_mla_decode_npu_active() const noexcept override;
+    size_t mla_decode_min_kv() const noexcept override;
+    void sync_mla_decode_kv(
+        size_t mla_layer_idx,
+        const bf16_t* cache_base,
+        size_t latent_width,
+        size_t dirty_begin,
+        size_t dirty_end) override;
+    void invalidate_mla_decode_kv() override;
+    bool mla_decode_attention(
+        size_t mla_layer_idx,
+        const bf16_t* q_full_32x576,
+        const bf16_t* cache_base,
+        size_t kv_len,
+        float softmax_scale,
+        float* attn_lat_32x512_out) override;
     size_t decode_gemv_min_bytes() const noexcept override;
     size_t max_mla_kv_window() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;

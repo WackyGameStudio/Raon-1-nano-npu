@@ -244,6 +244,7 @@ bool run_decode_gemv_unit_tests(
     cfg.mm_xclbin_path = mm_xclbin_path;
     cfg.decode_gemv_xclbin_path = decode_gemv_xclbin_path;
     cfg.decode_gemv_min_bytes = 0;  // benchmark every decode shape in unit test
+    cfg.mla_decode_min_kv = 1;
     cfg.npu_min_tokens = 16;
     raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
     if (!npu_exec.is_decode_gemv_npu_active()) {
@@ -332,6 +333,20 @@ bool run_decode_gemv_unit_tests(
             std::cerr << "FAIL: NPU FUSED DECODE MLP cosine < 0.995\n";
             return false;
         }
+        std::vector<raon::bf16_t> x_alt(mlp_gu.cols);
+        for (auto& v : x_alt) v = raon::f32_to_bf16_rne(dist(rng));
+        std::vector<raon::bf16_t> y_alt_ref(mlp_dn.rows);
+        npu_exec.linear_q4k_decode_mlp(x_alt.data(), mlp_gu, mlp_dn, y_alt_ref.data());
+        std::vector<raon::bf16_t> y_det(mlp_dn.rows);
+        for (int it = 0; it < 20; ++it) {
+            const auto& xin = (it % 2 == 0) ? x : x_alt;
+            const auto& yref = (it % 2 == 0) ? y_npu : y_alt_ref;
+            npu_exec.linear_q4k_decode_mlp(xin.data(), mlp_gu, mlp_dn, y_det.data());
+            if (std::memcmp(y_det.data(), yref.data(), y_det.size() * sizeof(raon::bf16_t)) != 0) {
+                std::cerr << "FAIL: NPU FUSED DECODE MLP alternating-input non-deterministic at iter=" << it << "\n";
+                return false;
+            }
+        }
     }
 
     // Unified Q8_NPU lm_head (mode=2, 2-slot)
@@ -378,7 +393,99 @@ bool run_decode_gemv_unit_tests(
         }
     }
 
-    std::cout << "[PASS] Direct NPU vs CPU unified decode GEMV + MLP + lm_head unit parity\n";
+    // Unified Absorbed MLA Decode (mode=3) parity + incremental sync across kv_len=512..65536
+    if (npu_exec.is_mla_decode_npu_active()) {
+        constexpr size_t kHeads = 32;
+        constexpr size_t kLat = 576;
+        constexpr size_t kLora = 512;
+        const float sm_scale = 1.0f / std::sqrt(192.0f);
+        constexpr size_t kMaxKv = 65536;
+
+        std::mt19937 mla_rng(777);
+        std::normal_distribution<float> mla_nd(0.0f, 0.35f);
+        std::vector<raon::bf16_t> q_full(kHeads * kLat);
+        std::vector<raon::bf16_t> kv_cache(kMaxKv * kLat);
+        for (auto& v : q_full) v = raon::f32_to_bf16_rne(mla_nd(mla_rng));
+        for (auto& v : kv_cache) v = raon::f32_to_bf16_rne(mla_nd(mla_rng));
+
+        auto cpu_mla_decode_ref = [&](size_t kv_len, std::vector<float>& out) {
+            out.assign(kHeads * kLora, 0.0f);
+            pool.parallel_for(kHeads, 4, [&](size_t hb, size_t he) {
+                std::vector<float> scores(kv_len);
+                std::vector<float> qf(kLat);
+                for (size_t h = hb; h < he; ++h) {
+                    for (size_t r = 0; r < kLat; ++r) {
+                        qf[r] = raon::bf16_to_f32(q_full[h * kLat + r]);
+                    }
+                    float mx = -INFINITY;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const raon::bf16_t* kv = kv_cache.data() + s * kLat;
+                        float dot = 0.0f;
+                        for (size_t r = 0; r < kLat; ++r) dot += qf[r] * raon::bf16_to_f32(kv[r]);
+                        const float sv = dot * sm_scale;
+                        scores[s] = sv;
+                        if (sv > mx) mx = sv;
+                    }
+                    double sum_e = 0.0;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const float w = std::exp(scores[s] - mx);
+                        scores[s] = w;
+                        sum_e += static_cast<double>(w);
+                    }
+                    const float inv = 1.0f / static_cast<float>(sum_e);
+                    float* dst = out.data() + h * kLora;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const float p = scores[s] * inv;
+                        const raon::bf16_t* kv = kv_cache.data() + s * kLat;
+                        for (size_t r = 0; r < kLora; ++r) dst[r] += p * raon::bf16_to_f32(kv[r]);
+                    }
+                }
+            });
+        };
+
+        auto cos_f32 = [](const float* a, const float* b, size_t n) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                dot += static_cast<double>(a[i]) * b[i];
+                na += static_cast<double>(a[i]) * a[i];
+                nb += static_cast<double>(b[i]) * b[i];
+            }
+            return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        };
+
+        size_t synced = 0;
+        for (size_t kv_len : {size_t{512}, size_t{2048}, size_t{2049}, size_t{8237}, size_t{16384}, size_t{65536}}) {
+            std::vector<float> cpu_ref;
+            const auto tc0 = std::chrono::steady_clock::now();
+            cpu_mla_decode_ref(kv_len, cpu_ref);
+            const auto tc1 = std::chrono::steady_clock::now();
+
+            npu_exec.sync_mla_decode_kv(0, kv_cache.data(), kLat, synced, kv_len);
+            synced = kv_len;
+
+            std::vector<float> npu_out(kHeads * kLora, 0.0f);
+            // Warm up shape once, then time
+            if (!npu_exec.mla_decode_attention(0, q_full.data(), kv_cache.data(), kv_len, sm_scale, npu_out.data())) {
+                std::cerr << "FAIL: mla_decode_attention returned false for kv_len=" << kv_len << "\n";
+                return false;
+            }
+            const auto tn0 = std::chrono::steady_clock::now();
+            npu_exec.mla_decode_attention(0, q_full.data(), kv_cache.data(), kv_len, sm_scale, npu_out.data());
+            const auto tn1 = std::chrono::steady_clock::now();
+
+            const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+            const double cos = cos_f32(cpu_ref.data(), npu_out.data(), kHeads * kLora);
+            std::cout << "  [NPU DECODE MLA kv_len=" << kv_len << "] cos=" << cos
+                      << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+            if (!std::isfinite(cos) || cos < 0.999) {
+                std::cerr << "FAIL: NPU MLA decode cosine < 0.999 at kv_len=" << kv_len << "\n";
+                return false;
+            }
+        }
+    }
+
+    std::cout << "[PASS] Direct NPU vs CPU unified decode GEMV + MLP + MLA + lm_head unit parity\n";
     return true;
 }
 
@@ -790,11 +897,13 @@ int main(int argc, char** argv) {
     const bool lm_head_npu_active = model.linear_executor()->is_lm_head_npu_active();
     const bool decode_gemv_npu_active = model.linear_executor()->is_decode_gemv_npu_active();
     const bool mla_prefill_npu_active = model.linear_executor()->is_mla_prefill_npu_active();
+    const bool mla_decode_npu_active = model.linear_executor()->is_mla_decode_npu_active();
     const auto& topo = model.thread_pool().topology();
     std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
               << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false")
               << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false")
-              << ", mla_prefill_npu_active=" << (mla_prefill_npu_active ? "true" : "false") << ")\n";
+              << ", mla_prefill_npu_active=" << (mla_prefill_npu_active ? "true" : "false")
+              << ", mla_decode_npu_active=" << (mla_decode_npu_active ? "true" : "false") << ")\n";
     std::cout << "Runtime policy: threads=" << model.thread_pool().num_threads()
               << ", game_mode=" << (model.thread_pool().game_mode() ? "true" : "false")
               << ", hybrid_cpu=" << (topo.is_hybrid ? "true" : "false")
@@ -802,6 +911,7 @@ int main(int argc, char** argv) {
               << ", affinity=0x" << model.thread_pool().affinity_mask() << std::dec
               << ", priority=" << model.thread_pool().priority_name()
               << ", decode_gemv_min_bytes=" << model.linear_executor()->decode_gemv_min_bytes()
+              << ", mla_decode_min_kv=" << model.linear_executor()->mla_decode_min_kv()
               << ", prefix_cache_mb=" << (model.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
               << "\n";
 
@@ -874,29 +984,58 @@ int main(int argc, char** argv) {
 
     model.restore();
     std::vector<raon::bf16_t> first_run_logits(V);
+    std::unordered_map<std::string, std::vector<float>> first_trace;
+    auto record_first = [&](const std::string& name, const float* data, size_t count) {
+        first_trace[name].assign(data, data + count);
+    };
     {
-        const raon::bf16_t* lg = model.forward(top1_pre);
+        const raon::bf16_t* lg = model.forward(top1_pre, record_first);
         std::memcpy(first_run_logits.data(), lg, V * sizeof(raon::bf16_t));
     }
-    model.restore();
-    const raon::bf16_t* second_run_logits = model.forward(top1_pre);
-    if (std::memcmp(first_run_logits.data(), second_run_logits, V * sizeof(raon::bf16_t)) != 0) {
-        size_t ndiff = 0;
-        float max_d = 0.0f;
-        for (size_t i = 0; i < V; ++i) {
-            if (first_run_logits[i] != second_run_logits[i]) {
-                ++ndiff;
-                const float d = std::abs(raon::bf16_to_f32(first_run_logits[i]) - raon::bf16_to_f32(second_run_logits[i]));
-                if (d > max_d) max_d = d;
+    for (int det_it = 1; det_it <= 10; ++det_it) {
+        model.restore();
+        std::unordered_map<std::string, std::vector<float>> cur_trace;
+        auto record_cur = [&](const std::string& name, const float* data, size_t count) {
+            cur_trace[name].assign(data, data + count);
+        };
+        const raon::bf16_t* second_run_logits = model.forward(top1_pre, record_cur);
+        if (std::memcmp(first_run_logits.data(), second_run_logits, V * sizeof(raon::bf16_t)) != 0) {
+            for (const char* key : {"embed_tokens", "per_layer_inputs", "layer_0_rda", "layer_3_mla", "layer_11_mla", "layer_23_mla", "final_norm"}) {
+                const auto it1 = first_trace.find(key);
+                const auto it2 = cur_trace.find(key);
+                if (it1 != first_trace.end() && it2 != cur_trace.end() &&
+                    it1->second.size() == it2->second.size() &&
+                    std::memcmp(it1->second.data(), it2->second.data(), it1->second.size() * sizeof(float)) != 0) {
+                    size_t td = 0;
+                    float tmax = 0.0f;
+                    for (size_t i = 0; i < it1->second.size(); ++i) {
+                        if (it1->second[i] != it2->second[i]) {
+                            ++td;
+                            tmax = std::max(tmax, std::abs(it1->second[i] - it2->second[i]));
+                        }
+                    }
+                    std::cerr << "  [TRACE DIFF iter=" << det_it << "] stage=" << key
+                              << " ndiff=" << td << "/" << it1->second.size() << " max_diff=" << tmax << "\n";
+                    break;
+                }
             }
+            size_t ndiff = 0;
+            float max_d = 0.0f;
+            for (size_t i = 0; i < V; ++i) {
+                if (first_run_logits[i] != second_run_logits[i]) {
+                    ++ndiff;
+                    const float d = std::abs(raon::bf16_to_f32(first_run_logits[i]) - raon::bf16_to_f32(second_run_logits[i]));
+                    if (d > max_d) max_d = d;
+                }
+            }
+            std::cerr << "FAIL: restore() did not produce bit-identical logits at iter=" << det_it
+                      << " (ndiff=" << ndiff << "/" << V << ", max_diff=" << max_d
+                      << ", argmax1=" << argmax_bf16(first_run_logits.data(), V)
+                      << ", argmax2=" << argmax_bf16(second_run_logits, V) << ")\n";
+            return 5;
         }
-        std::cerr << "FAIL: restore() did not produce bit-identical logits (ndiff=" << ndiff
-                  << "/" << V << ", max_diff=" << max_d
-                  << ", argmax1=" << argmax_bf16(first_run_logits.data(), V)
-                  << ", argmax2=" << argmax_bf16(second_run_logits, V) << ")\n";
-        return 5;
     }
-    std::cout << "[PASS] checkpoint()/restore() bit-exactness verified\n";
+    std::cout << "[PASS] checkpoint()/restore() bit-exactness verified (10 iterations)\n";
 
     // 3b. WY chunk-parallel RDA vs Serial RDA numerical parity on L=28 and L=512 (CPU exact check)
     if (!npu_active) {

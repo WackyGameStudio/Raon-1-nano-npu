@@ -229,6 +229,8 @@ public:
                   << ", affinity=0x" << std::hex << pool.affinity_mask() << std::dec
                   << ", priority=" << pool.priority_name()
                   << ", decode_npu_min_mb=" << (model_.linear_executor()->decode_gemv_min_bytes() / (1024.0 * 1024.0))
+                  << ", mla_decode=" << (model_.linear_executor()->is_mla_decode_npu_active() ? "on" : "off")
+                  << "(min_kv=" << model_.linear_executor()->mla_decode_min_kv() << ")"
                   << ", prefix_cache_mb=" << (model_.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
                   << ", prefix_stride=" << model_.prefix_cache_stride_tokens()
                   << std::endl;

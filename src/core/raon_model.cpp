@@ -194,6 +194,7 @@ void RaonModel::load(const std::string& model_dir, uint32_t max_context_length) 
     for (auto& buf : mla_latent_cache_) {
         buf.assign(static_cast<size_t>(max_ctx_len_) * latent_width, 0);
     }
+    mla_kv_dirty_from_.assign(static_cast<size_t>(mla_idx), 0);
 
     // Allocate reusable scratch buffers
     const size_t H = cfg_.hidden_size;
@@ -338,6 +339,8 @@ void RaonModel::set_linear_executor(std::unique_ptr<ILinearExecutor> executor) {
     linear_ = std::move(executor);
     clear_prefix_cache();
     mla_resident_tokens_.clear();
+    std::fill(mla_kv_dirty_from_.begin(), mla_kv_dirty_from_.end(), 0);
+    linear_->invalidate_mla_decode_kv();
     if (loaded_) {
         prepare_weights_for_executor();
     }
@@ -448,6 +451,10 @@ int32_t RaonModel::restore() {
     std::copy(snapshot_.rda_states.begin(), snapshot_.rda_states.end(), rda_states_.begin());
     active_tokens_ = snapshot_.active_tokens;
     mla_resident_tokens_ = active_tokens_;
+    const size_t restored_len = static_cast<size_t>(current_ctx_len_);
+    for (auto& d : mla_kv_dirty_from_) {
+        d = std::min(d, restored_len);
+    }
     last_step_has_logits_ = false;
     return current_ctx_len_;
 }
@@ -1317,6 +1324,9 @@ void RaonModel::prepare_mla_q_and_kv(
     bf16_t* cur_slot = cache_base + ctx_pos * latent_width;
     rms_norm_bf16_to_bf16(kv_lat_raw, m.kv_a_norm.data, cur_slot, kv_lora, cfg_.mla_latent_norm_eps);
     std::memcpy(cur_slot + kv_lora, k_pe_raw, qk_pe * sizeof(bf16_t));
+    if (static_cast<size_t>(lw.mla_cache_idx) < mla_kv_dirty_from_.size()) {
+        mla_kv_dirty_from_[lw.mla_cache_idx] = std::min(mla_kv_dirty_from_[lw.mla_cache_idx], ctx_pos);
+    }
 }
 
 void RaonModel::run_mla_attn_step(
@@ -1339,6 +1349,74 @@ void RaonModel::run_mla_attn_step(
 
     const size_t uk_groups = kv_lora / kQ4nxGroup;
     const size_t uv_groups = kv_lora / kQ4nxGroup;
+
+    if (linear_->is_mla_decode_npu_active() && kv_len >= linear_->mla_decode_min_kv()) {
+        std::vector<bf16_t> q_full_bf16(n_heads * latent_width, 0);
+        pool_.parallel_for(n_heads, 4, [&](size_t h_begin, size_t h_end) {
+            alignas(64) float qa[512];
+            for (size_t h = h_begin; h < h_end; ++h) {
+                std::memset(qa, 0, sizeof(qa));
+                const bf16_t* qh = q_buf + h * q_hd;
+                const int8_t* uk_q = m.w_uk.q + h * (qk_nope * kv_lora);
+                const float* uk_s = m.w_uk.scale + h * (qk_nope * uk_groups);
+                for (size_t d = 0; d < qk_nope; ++d) {
+                    const float qd = bf16_to_f32(qh[d]);
+                    const int8_t* uk_row_q = uk_q + d * kv_lora;
+                    const float* uk_row_s = uk_s + d * uk_groups;
+                    for (size_t g = 0; g < uk_groups; ++g) {
+                        const __m512 vcoeff = _mm512_set1_ps(qd * uk_row_s[g]);
+                        const int8_t* qg = uk_row_q + g * kQ4nxGroup;
+                        float* dst_g = qa + g * kQ4nxGroup;
+                        _mm512_storeu_ps(dst_g, _mm512_fmadd_ps(vcoeff, load_i8_16_as_f32_v(qg), _mm512_loadu_ps(dst_g)));
+                        _mm512_storeu_ps(dst_g + 16, _mm512_fmadd_ps(vcoeff, load_i8_16_as_f32_v(qg + 16), _mm512_loadu_ps(dst_g + 16)));
+                    }
+                }
+                bf16_t* dst = q_full_bf16.data() + h * latent_width;
+                for (size_t r = 0; r < kv_lora; r += 16) {
+                    const __m256i packed = pack_f32_16_to_bf16_rne_v(_mm512_loadu_ps(qa + r));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + r), packed);
+                }
+                std::memcpy(dst + kv_lora, qh + qk_nope, qk_pe * sizeof(bf16_t));
+            }
+        });
+
+        const size_t cidx = static_cast<size_t>(lw.mla_cache_idx);
+        const size_t dirty_from = (cidx < mla_kv_dirty_from_.size()) ? mla_kv_dirty_from_[cidx] : 0;
+        linear_->sync_mla_decode_kv(cidx, cache_base, latent_width, dirty_from, kv_len);
+        if (cidx < mla_kv_dirty_from_.size()) {
+            mla_kv_dirty_from_[cidx] = kv_len;
+        }
+
+        std::vector<float> attn_lat_all(n_heads * kv_lora, 0.0f);
+        if (linear_->mla_decode_attention(
+                cidx, q_full_bf16.data(), cache_base, kv_len, softmax_scale, attn_lat_all.data())) {
+            pool_.parallel_for(n_heads, 4, [&](size_t h_begin, size_t h_end) {
+                for (size_t h = h_begin; h < h_end; ++h) {
+                    const float* attn_lat = attn_lat_all.data() + h * kv_lora;
+                    const int8_t* uv_q = m.w_uv.q + h * (v_dim * kv_lora);
+                    const float* uv_s = m.w_uv.scale + h * (v_dim * uv_groups);
+                    bf16_t* dst_ctx = ctx_out + h * v_dim;
+                    const bf16_t* gh = g_raw + h * v_dim;
+                    for (size_t d = 0; d < v_dim; ++d) {
+                        const int8_t* uv_row_q = uv_q + d * kv_lora;
+                        const float* uv_row_s = uv_s + d * uv_groups;
+                        float val = 0.0f;
+                        for (size_t g = 0; g < uv_groups; ++g) {
+                            const int8_t* qg = uv_row_q + g * kQ4nxGroup;
+                            const float* ag = attn_lat + g * kQ4nxGroup;
+                            const __m512 d0 = _mm512_mul_ps(load_i8_16_as_f32_v(qg), _mm512_loadu_ps(ag));
+                            const __m512 d1 = _mm512_mul_ps(load_i8_16_as_f32_v(qg + 16), _mm512_loadu_ps(ag + 16));
+                            val += uv_row_s[g] * hsum_f32_v(_mm512_add_ps(d0, d1));
+                        }
+                        const bf16_t ctx_bf16 = f32_to_bf16_rne(val);
+                        const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
+                        dst_ctx[d] = f32_to_bf16_rne(bf16_to_f32(ctx_bf16) * bf16_to_f32(gate_bf16));
+                    }
+                }
+            });
+            return;
+        }
+    }
 
     if (kv_len > 2048) {
         // Shared-KV L2-tiled online softmax across all 32 heads (cuts DRAM traffic ~16x at 256K).
@@ -2255,111 +2333,147 @@ void RaonModel::run_mla_unabsorbed_batch(
     }
 
     if (max_kv > kv_win) {
-        // Multi-window Split-KV FlashAttention-2 online softmax (bounds buffers <= ~80 MiB up to 262,144 tokens).
-        std::vector<bf16_t> kv_lat_win(kv_win * kv_lora);
-        std::vector<bf16_t> kv_exp_win(kv_win * kv_exp_dim);
+        // Multi-window Split-KV FlashAttention-2 online softmax with Window-Grouping
+        // (groups G consecutive windows to cut mm_rtm2_glu <-> raon_mla_prefill hw_context switches).
+        size_t win_group = 2;
+        if (const char* env_grp = std::getenv("RAON_MLA_KV_WIN_GROUP")) {
+            char* end = nullptr;
+            const unsigned long parsed_grp = std::strtoul(env_grp, &end, 10);
+            if (end != env_grp && parsed_grp >= 1) {
+                win_group = std::clamp<size_t>(static_cast<size_t>(parsed_grp), 1u, 4u);
+            }
+        }
+        const size_t total_windows = (max_kv + kv_win - 1) / kv_win;
+        const size_t actual_group = std::min(win_group, total_windows);
+
+        auto& kv_lat_win = prefill_scratch_.kv_lat_win;
+        if (kv_lat_win.size() < kv_win * kv_lora) {
+            kv_lat_win.resize(kv_win * kv_lora);
+        }
+        auto& kv_exp_group = prefill_scratch_.kv_exp_group;
+        if (kv_exp_group.size() < actual_group) {
+            kv_exp_group.resize(actual_group);
+        }
+        for (size_t g = 0; g < actual_group; ++g) {
+            if (kv_exp_group[g].size() < kv_win * kv_exp_dim) {
+                kv_exp_group[g].resize(kv_win * kv_exp_dim);
+            }
+        }
         std::vector<float> y_acc(T * ctx_dim, 0.0f);
         std::vector<float> m_acc(T * n_heads, -INFINITY);
         std::vector<float> l_acc(T * n_heads, 0.0f);
 
-        for (size_t win_start = 0; win_start < max_kv; win_start += kv_win) {
-            const size_t win_len = std::min(kv_win, max_kv - win_start);
-            const size_t s_grain = std::max<size_t>(1, win_len / (pool_.num_threads() * 2));
-            pool_.parallel_for(win_len, s_grain, [&](size_t sb, size_t se) {
-                for (size_t s = sb; s < se; ++s) {
-                    std::memcpy(
-                        kv_lat_win.data() + s * kv_lora,
-                        cache_base + (win_start + s) * latent_width,
-                        kv_lora * sizeof(bf16_t));
-                }
-            });
-            linear_->linear_q4k(kv_lat_win.data(), m.kv_b_proj, kv_exp_win.data(), win_len);
+        for (size_t wg_base = 0; wg_base < total_windows; wg_base += actual_group) {
+            const size_t wg_count = std::min(actual_group, total_windows - wg_base);
 
-            if (linear_->mla_prefill_window(
-                    mla_q_batch,
-                    kv_exp_win.data(),
-                    cache_base + win_start * latent_width,
-                    latent_width,
-                    ctx_start,
-                    T,
-                    win_start,
-                    win_len,
-                    softmax_scale,
-                    /*reuse_packed_q=*/(win_start > 0),
-                    y_acc.data(),
-                    m_acc.data(),
-                    l_acc.data())) {
-                continue;
+            // Phase 1: Batch consecutive kv_b_proj expansions on mm_rtm2_glu
+            for (size_t g = 0; g < wg_count; ++g) {
+                const size_t win_start = (wg_base + g) * kv_win;
+                const size_t win_len = std::min(kv_win, max_kv - win_start);
+                const size_t s_grain = std::max<size_t>(1, win_len / (pool_.num_threads() * 2));
+                pool_.parallel_for(win_len, s_grain, [&](size_t sb, size_t se) {
+                    for (size_t s = sb; s < se; ++s) {
+                        std::memcpy(
+                            kv_lat_win.data() + s * kv_lora,
+                            cache_base + (win_start + s) * latent_width,
+                            kv_lora * sizeof(bf16_t));
+                    }
+                });
+                linear_->linear_q4k(kv_lat_win.data(), m.kv_b_proj, kv_exp_group[g].data(), win_len);
             }
 
-            // CPU AVX-512 Split-KV causal window fallback
-            const bf16_t* pe_win = cache_base + win_start * latent_width;
-            pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
-                std::vector<bf16_t> k_h(win_len * q_hd);
-                std::vector<bf16_t> v_h(win_len * v_dim);
-                std::vector<float> scores(win_len);
-                alignas(64) float qv[192];
-                alignas(64) float ow[128];
+            // Phase 2: Batch Split-KV attention windows on raon_mla_prefill back-to-back
+            for (size_t g = 0; g < wg_count; ++g) {
+                const size_t win_start = (wg_base + g) * kv_win;
+                const size_t win_len = std::min(kv_win, max_kv - win_start);
+                const bf16_t* kv_exp_ptr = kv_exp_group[g].data();
 
-                for (size_t h = h_begin; h < h_end; ++h) {
-                    for (size_t s = 0; s < win_len; ++s) {
-                        const bf16_t* src_kv = kv_exp_win.data() + s * kv_exp_dim + h * (qk_nope + v_dim);
-                        const bf16_t* src_pe = pe_win + s * latent_width + kv_lora;
-                        bf16_t* dst_k = k_h.data() + s * q_hd;
-                        std::memcpy(dst_k, src_kv, qk_nope * sizeof(bf16_t));
-                        std::memcpy(dst_k + qk_nope, src_pe, qk_pe * sizeof(bf16_t));
-                        std::memcpy(v_h.data() + s * v_dim, src_kv + qk_nope, v_dim * sizeof(bf16_t));
-                    }
-
-                    for (size_t t = 0; t < T; ++t) {
-                        const size_t q_global = ctx_start + t;
-                        if (q_global < win_start) continue;
-                        const size_t active_kv = std::min(win_len, q_global - win_start + 1);
-                        const bf16_t* qp = mla_q_batch + t * q_dim + h * q_hd;
-                        for (size_t d = 0; d < q_hd; d += 16) {
-                            _mm512_storeu_ps(qv + d, load_bf16_16_as_f32_v(qp + d));
-                        }
-                        float m_w = -INFINITY;
-                        for (size_t s = 0; s < active_kv; ++s) {
-                            const bf16_t* kh = k_h.data() + s * q_hd;
-                            __m512 acc = _mm512_setzero_ps();
-                            for (size_t d = 0; d < q_hd; d += 16) {
-                                acc = _mm512_fmadd_ps(_mm512_loadu_ps(qv + d), load_bf16_16_as_f32_v(kh + d), acc);
-                            }
-                            const float sv = hsum_f32_v(acc) * softmax_scale;
-                            scores[s] = sv;
-                            if (sv > m_w) m_w = sv;
-                        }
-                        double l_w_acc = 0.0;
-                        std::memset(ow, 0, sizeof(ow));
-                        for (size_t s = 0; s < active_kv; ++s) {
-                            const float p = std::exp(scores[s] - m_w);
-                            l_w_acc += static_cast<double>(p);
-                            const __m512 vp = _mm512_set1_ps(p);
-                            const bf16_t* vh = v_h.data() + s * v_dim;
-                            for (size_t d = 0; d < v_dim; d += 16) {
-                                _mm512_storeu_ps(ow + d, _mm512_fmadd_ps(vp, load_bf16_16_as_f32_v(vh + d), _mm512_loadu_ps(ow + d)));
-                            }
-                        }
-                        const float l_w = static_cast<float>(l_w_acc);
-                        float& m_cur = m_acc[t * n_heads + h];
-                        float& l_cur = l_acc[t * n_heads + h];
-                        float* y_dst = y_acc.data() + t * ctx_dim + h * v_dim;
-                        const float m_new = std::max(m_cur, m_w);
-                        const float alpha_old = (l_cur > 0.0f) ? std::exp(m_cur - m_new) : 0.0f;
-                        const float alpha_new = std::exp(m_w - m_new);
-                        const __m512 va_old = _mm512_set1_ps(alpha_old);
-                        const __m512 va_new = _mm512_set1_ps(alpha_new);
-                        for (size_t d = 0; d < v_dim; d += 16) {
-                            const __m512 yo = _mm512_loadu_ps(y_dst + d);
-                            const __m512 on = _mm512_loadu_ps(ow + d);
-                            _mm512_storeu_ps(y_dst + d, _mm512_fmadd_ps(va_new, on, _mm512_mul_ps(va_old, yo)));
-                        }
-                        l_cur = l_cur * alpha_old + l_w * alpha_new;
-                        m_cur = m_new;
-                    }
+                if (linear_->mla_prefill_window(
+                        mla_q_batch,
+                        kv_exp_ptr,
+                        cache_base + win_start * latent_width,
+                        latent_width,
+                        ctx_start,
+                        T,
+                        win_start,
+                        win_len,
+                        softmax_scale,
+                        /*reuse_packed_q=*/(win_start > 0),
+                        y_acc.data(),
+                        m_acc.data(),
+                        l_acc.data())) {
+                    continue;
                 }
-            });
+
+                // CPU AVX-512 Split-KV causal window fallback
+                const bf16_t* pe_win = cache_base + win_start * latent_width;
+                pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
+                    std::vector<bf16_t> k_h(win_len * q_hd);
+                    std::vector<bf16_t> v_h(win_len * v_dim);
+                    std::vector<float> scores(win_len);
+                    alignas(64) float qv[192];
+                    alignas(64) float ow[128];
+
+                    for (size_t h = h_begin; h < h_end; ++h) {
+                        for (size_t s = 0; s < win_len; ++s) {
+                            const bf16_t* src_kv = kv_exp_ptr + s * kv_exp_dim + h * (qk_nope + v_dim);
+                            const bf16_t* src_pe = pe_win + s * latent_width + kv_lora;
+                            bf16_t* dst_k = k_h.data() + s * q_hd;
+                            std::memcpy(dst_k, src_kv, qk_nope * sizeof(bf16_t));
+                            std::memcpy(dst_k + qk_nope, src_pe, qk_pe * sizeof(bf16_t));
+                            std::memcpy(v_h.data() + s * v_dim, src_kv + qk_nope, v_dim * sizeof(bf16_t));
+                        }
+
+                        for (size_t t = 0; t < T; ++t) {
+                            const size_t q_global = ctx_start + t;
+                            if (q_global < win_start) continue;
+                            const size_t active_kv = std::min(win_len, q_global - win_start + 1);
+                            const bf16_t* qp = mla_q_batch + t * q_dim + h * q_hd;
+                            for (size_t d = 0; d < q_hd; d += 16) {
+                                _mm512_storeu_ps(qv + d, load_bf16_16_as_f32_v(qp + d));
+                            }
+                            float m_w = -INFINITY;
+                            for (size_t s = 0; s < active_kv; ++s) {
+                                const bf16_t* kh = k_h.data() + s * q_hd;
+                                __m512 acc = _mm512_setzero_ps();
+                                for (size_t d = 0; d < q_hd; d += 16) {
+                                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(qv + d), load_bf16_16_as_f32_v(kh + d), acc);
+                                }
+                                const float sv = hsum_f32_v(acc) * softmax_scale;
+                                scores[s] = sv;
+                                if (sv > m_w) m_w = sv;
+                            }
+                            double l_w_acc = 0.0;
+                            std::memset(ow, 0, sizeof(ow));
+                            for (size_t s = 0; s < active_kv; ++s) {
+                                const float p = std::exp(scores[s] - m_w);
+                                l_w_acc += static_cast<double>(p);
+                                const __m512 vp = _mm512_set1_ps(p);
+                                const bf16_t* vh = v_h.data() + s * v_dim;
+                                for (size_t d = 0; d < v_dim; d += 16) {
+                                    _mm512_storeu_ps(ow + d, _mm512_fmadd_ps(vp, load_bf16_16_as_f32_v(vh + d), _mm512_loadu_ps(ow + d)));
+                                }
+                            }
+                            const float l_w = static_cast<float>(l_w_acc);
+                            float& m_cur = m_acc[t * n_heads + h];
+                            float& l_cur = l_acc[t * n_heads + h];
+                            float* y_dst = y_acc.data() + t * ctx_dim + h * v_dim;
+                            const float m_new = std::max(m_cur, m_w);
+                            const float alpha_old = (l_cur > 0.0f) ? std::exp(m_cur - m_new) : 0.0f;
+                            const float alpha_new = std::exp(m_w - m_new);
+                            const __m512 va_old = _mm512_set1_ps(alpha_old);
+                            const __m512 va_new = _mm512_set1_ps(alpha_new);
+                            for (size_t d = 0; d < v_dim; d += 16) {
+                                const __m512 yo = _mm512_loadu_ps(y_dst + d);
+                                const __m512 on = _mm512_loadu_ps(ow + d);
+                                _mm512_storeu_ps(y_dst + d, _mm512_fmadd_ps(va_new, on, _mm512_mul_ps(va_old, yo)));
+                            }
+                            l_cur = l_cur * alpha_old + l_w * alpha_new;
+                            m_cur = m_new;
+                        }
+                    }
+                });
+            }
         }
 
         // Normalize across windows and apply BF16-consistent sigmoid gate.
@@ -3009,6 +3123,9 @@ const bf16_t* RaonModel::prefill(
                 current_ctx_len_ = static_cast<int32_t>(match.matched_len);
                 active_tokens_.assign(full_seq.begin(), full_seq.begin() + match.matched_len);
                 mla_resident_tokens_ = active_tokens_;
+                for (auto& d : mla_kv_dirty_from_) {
+                    d = std::min(d, resident_shared);
+                }
                 tokens += reused;
                 count -= reused;
 

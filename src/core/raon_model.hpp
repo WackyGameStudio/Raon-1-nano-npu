@@ -209,6 +209,8 @@ private:
         std::vector<float> ple_mean_batch;
         std::vector<float> ple_gated_batch;
         std::vector<float> ple_delta_raw_batch;
+        std::vector<bf16_t> kv_lat_win;
+        std::vector<std::vector<bf16_t>> kv_exp_group;
     };
 
     void ensure_prefill_scratch(size_t max_t);
@@ -373,6 +375,7 @@ private:
     std::vector<float> rda_states_;
     // 6 MLA layers: latent_kv [6][max_ctx_len * 576] BF16 (6.75 KiB / token)
     std::vector<std::vector<bf16_t>> mla_latent_cache_;
+    std::vector<size_t> mla_kv_dirty_from_;
     StateSnapshot snapshot_;
     PrefixTreeCache prefix_cache_;
     std::vector<int32_t> active_tokens_;

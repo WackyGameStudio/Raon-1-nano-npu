@@ -349,12 +349,84 @@ constexpr uint32_t kDecodeGemvHeaderBf16 = 32;
 constexpr uint32_t kDecodeGemvSlotBf16 = kDecodeGemvHeaderBf16 + static_cast<uint32_t>(kDecodeGemvMaxK);
 constexpr uint32_t kDecodeGemvBf16PerWBlock = static_cast<uint32_t>(kQ4kBlockBytes / 2);
 
-void write_decode_header(bf16_t* slot, uint32_t k_blocks, uint32_t rounds, uint32_t mode) noexcept {
+void write_decode_header(
+    bf16_t* slot, uint32_t k_blocks, uint32_t rounds, uint32_t mode, uint32_t extra = 0) noexcept {
     auto* hdr = reinterpret_cast<uint32_t*>(slot);
     hdr[0] = k_blocks;
     hdr[1] = rounds;
     hdr[2] = mode;
-    hdr[3] = 0;
+    hdr[3] = extra;
+}
+
+constexpr uint32_t kMlaDecPasses = 8;
+constexpr uint32_t kMlaDecHeadsPerPass = 4;
+constexpr uint32_t kMlaDecKvLora = 512;
+constexpr uint32_t kMlaDecLatentWidth = 576;
+constexpr uint32_t kMlaDecStripeTokens = 128;
+constexpr uint32_t kMlaDecMaxChunkStripes = 512;  // 65,536 tokens per NPU dispatch
+constexpr uint32_t kMlaDecStripeBf16 = 32 * kDecodeGemvBf16PerWBlock;         // 75,776 BF16
+constexpr uint32_t kMlaDecColStreamBf16 = 2 * kDecodeGemvBf16PerWBlock;      // 4,736 BF16
+constexpr uint32_t kMlaDecRoundsPerPass = kMlaDecHeadsPerPass * 16 + 1;      // 65
+constexpr uint32_t kMlaDecYPerColBf16 = kMlaDecRoundsPerPass * kLmHeadMPerCol;  // 8,320 BF16
+constexpr uint32_t kMlaDecYPassBf16 = kColumns * kMlaDecYPerColBf16;          // 66,560 BF16
+
+inline size_t mla_decode_token_bf16_offset(size_t tok_idx) noexcept {
+    const size_t stripe = tok_idx / kMlaDecStripeTokens;
+    const size_t within = tok_idx % kMlaDecStripeTokens;
+    const size_t col = within / 16;
+    const size_t core = (within % 16) / 4;
+    const size_t slot = within % 4;
+    return stripe * kMlaDecStripeBf16 +
+           (col * 4 + core) * kDecodeGemvBf16PerWBlock +
+           slot * kMlaDecLatentWidth;
+}
+
+void build_mla_decode_seq(npu_sequence* seq, uint32_t stripe_start, uint32_t k_blocks) {
+    static constexpr npu_tiles kIT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    constexpr int kXPktId = 0;
+    constexpr int kWPktId = 1;
+    // Split 4,736-BF16 column stream into 4 x 1,184 BF16 sub-lines (592 uint32 <= 1024 Shim wrap limit).
+    constexpr uint32_t kSubLineBf16 = kMlaDecColStreamBf16 / 4;  // 1,184 BF16
+
+    seq->clear_cmds();
+    for (uint32_t pass = 0; pass < kMlaDecPasses; ++pass) {
+        const uint32_t x_off_bf16 = pass * kDecodeGemvSlotBf16;
+        seq->npu_dma_memcpy_nd(
+            sizeof(uint16_t), 2, MM2S, kIT[0], bd_0, it_channel_0,
+            {0, 0, 0, x_off_bf16}, {1, 1, 1, kDecodeGemvSlotBf16}, {0, 0, 0, 1},
+            kXPktId, 0, false, aggressive_cache);
+
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            const uint32_t y_off_bf16 = pass * kMlaDecYPassBf16 + col * kMlaDecYPerColBf16;
+            const uint32_t wa_off_bf16 = stripe_start * kMlaDecStripeBf16 + col * 4 * kDecodeGemvBf16PerWBlock;
+            const uint32_t wb_off_bf16 = wa_off_bf16 + 2 * kDecodeGemvBf16PerWBlock;
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 0, S2MM, kIT[col], bd_1, it_channel_0,
+                {0, 0, 0, y_off_bf16}, {1, 1, 1, kMlaDecYPerColBf16}, {0, 0, 0, 1},
+                -1, 0, true, aggressive_cache);
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], bd_2, it_channel_1,
+                {0, 0, 0, wa_off_bf16},
+                {1, k_blocks, 4, kSubLineBf16},
+                {0, kMlaDecStripeBf16, kSubLineBf16, 1},
+                -1, 0, false, aggressive_cache);
+
+            const int wb_pkt = (col == 0) ? kWPktId : -1;
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], bd_3, it_channel_0,
+                {0, 0, 0, wb_off_bf16},
+                {1, k_blocks, 4, kSubLineBf16},
+                {0, kMlaDecStripeBf16, kSubLineBf16, 1},
+                wb_pkt, 0, false, aggressive_cache);
+        }
+
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            seq->npu_dma_wait(kIT[col], S2MM, it_channel_0);
+        }
+    }
+    seq->cmds2seq();
 }
 
 void reorder_q4k_decode_plain(uint8_t* dst, const Q4KView& w, size_t dout_pad) noexcept {
@@ -482,7 +554,7 @@ void append_decode_gemv_seq(
             seq->npu_dma_memcpy_nd(
                 sizeof(uint16_t), y_arg_id, S2MM, kIT[col], y_bd, it_channel_0,
                 {0, 0, 0, y_offset}, {1, 1, 1, kLmHeadMPerCol}, {0, 0, 0, 1},
-                -1, 0, true, aggressive_cache);
+                -1, 0, true, normal_cache);
 
             seq->npu_dma_memcpy_nd(
                 sizeof(uint16_t), 1, MM2S, kIT[col], wa_bd, it_channel_1,
@@ -738,8 +810,10 @@ struct XrtNpuLinearExecutor::Impl {
     bool lm_head_ready = false;
     bool decode_gemv_enabled = false;
     bool mla_prefill_enabled = false;
+    bool mla_decode_enabled = false;
     size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
     size_t mla_prefill_min_kv = 256;
+    size_t mla_decode_min_kv = 32768;
     size_t mla_kv_window = kMlaDefaultKvWindow;
     uint32_t lm_head_din = 0;
     uint32_t lm_head_vocab_valid = 0;
@@ -822,6 +896,23 @@ struct XrtNpuLinearExecutor::Impl {
     buffer<uint8_t> lm_head_2slot_bo_w;
     xrt::run lm_head_2slot_run;
 
+    struct MlaDecodeKey {
+        uint32_t stripe_start;
+        uint32_t k_blocks;
+        bool operator<(const MlaDecodeKey& o) const noexcept {
+            return std::tie(stripe_start, k_blocks) < std::tie(o.stripe_start, o.k_blocks);
+        }
+    };
+    struct MlaDecodeKvLayer {
+        buffer<uint16_t> bo;
+        size_t cap_stripes = 0;
+        size_t bo_generation = 0;
+        std::map<MlaDecodeKey, xrt::run> runs;
+    };
+    buffer<uint16_t> mla_decode_bo_y;
+    std::map<MlaDecodeKey, npu_app> mla_decode_apps;
+    std::array<MlaDecodeKvLayer, 6> mla_decode_kv_layers;
+
     struct MlaShapeKey {
         uint32_t active_l_begin;
         uint32_t active_q_chunks;
@@ -853,7 +944,8 @@ struct XrtNpuLinearExecutor::Impl {
           cpu_fallback(pool_in),
           npu_min_tokens(cfg.npu_min_tokens),
           decode_gemv_min_bytes(cfg.decode_gemv_min_bytes),
-          mla_prefill_min_kv(cfg.mla_prefill_min_kv) {
+          mla_prefill_min_kv(cfg.mla_prefill_min_kv),
+          mla_decode_min_kv(cfg.mla_decode_min_kv) {
         if (const char* env_min = std::getenv("RAON_NPU_MIN_M")) {
             char* end = nullptr;
             const unsigned long parsed = std::strtoul(env_min, &end, 10);
@@ -867,8 +959,17 @@ struct XrtNpuLinearExecutor::Impl {
             }
         }
         if (pool.game_mode() || parse_env_truthy(std::getenv("RAON_GAME_MODE"))) {
-            // Game-coexistence mode: offload all Q4_K M=1 decode GEMVs to NPU to avoid CPU wakeups.
+            // Game-coexistence mode: offload all Q4_K M=1 decode GEMVs to NPU to avoid CPU wakeups,
+            // and offload long-context MLA decode (>=4096) where NPU beats E-core CPU Shared-KV.
             decode_gemv_min_bytes = 0;
+            mla_decode_min_kv = std::min<size_t>(mla_decode_min_kv, 4096);
+        }
+        if (const char* env_mla_dec = std::getenv("RAON_MLA_DECODE_NPU_MIN_KV")) {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env_mla_dec, &end, 10);
+            if (end != env_mla_dec) {
+                mla_decode_min_kv = static_cast<size_t>(parsed);
+            }
         }
         if (const char* env_dmb = std::getenv("RAON_DECODE_NPU_MIN_MB")) {
             char* end = nullptr;
@@ -924,14 +1025,18 @@ struct XrtNpuLinearExecutor::Impl {
 
         if (!cfg.decode_gemv_xclbin_path.empty()) {
             decode_gemv_mgr = xclbin_mgr->register_xclbin(cfg.decode_gemv_xclbin_path);
-            decode_bo_x = decode_gemv_mgr->create_bo_buffer<uint16_t>(2 * kDecodeGemvSlotBf16);
+            decode_bo_x = decode_gemv_mgr->create_bo_buffer<uint16_t>(kMlaDecPasses * kDecodeGemvSlotBf16);
             decode_bo_y = decode_gemv_mgr->create_bo_buffer<uint16_t>(kLmHeadVocabPadded);
+            mla_decode_bo_y = decode_gemv_mgr->create_bo_buffer<uint16_t>(kMlaDecPasses * kMlaDecYPassBf16);
             decode_bo_x.memset(0);
             decode_bo_y.memset(0);
+            mla_decode_bo_y.memset(0);
             decode_bo_x.sync_to_device();
             decode_bo_y.sync_to_device();
+            mla_decode_bo_y.sync_to_device();
             decode_gemv_enabled = true;
             lm_head_enabled = true;
+            mla_decode_enabled = (mla_decode_min_kv > 0);
         } else if (!cfg.lm_head_xclbin_path.empty()) {
             lm_head_mgr = xclbin_mgr->register_xclbin(cfg.lm_head_xclbin_path);
             lm_head_bo_x = lm_head_mgr->create_bo_buffer<uint16_t>(kLmHeadDin);
@@ -1110,6 +1215,18 @@ struct XrtNpuLinearExecutor::Impl {
         return &inserted->second;
     }
 
+    void sync_decode_y(bf16_t* dst, size_t valid_elems) {
+        // Windows XRT FROM_DEVICE sync on <=4 KiB ranges intermittently leaves a stale
+        // cache line on 1536-row outputs; enforce a >=16 KiB floor matching normal NPU outputs.
+        constexpr size_t kMinFromDeviceSyncBytes = 16384;
+        const size_t y_sync_bytes = std::min<size_t>(
+            decode_bo_y.bo().size(),
+            std::max<size_t>(kMinFromDeviceSyncBytes, round_up(valid_elems * sizeof(bf16_t), 4096)));
+        decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+        const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
+        std::memcpy(dst, bo_y, valid_elems * sizeof(bf16_t));
+    }
+
     void execute_decode_gemv_locked(PreparedDecodeWeight& dw, const bf16_t* x, bf16_t* y) {
         using clock = std::chrono::steady_clock;
         timed_npu_calls += 1;
@@ -1130,12 +1247,7 @@ struct XrtNpuLinearExecutor::Impl {
         timed_dispatches += 1;
         const auto t2 = clock::now();
 
-        const size_t y_sync_bytes = std::min<size_t>(
-            decode_bo_y.bo().size(),
-            round_up(static_cast<size_t>(dw.dout_valid) * sizeof(bf16_t), 4096));
-        decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
-        const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
-        std::memcpy(y, bo_y, static_cast<size_t>(dw.dout_valid) * sizeof(bf16_t));
+        sync_decode_y(y, static_cast<size_t>(dw.dout_valid));
         const auto t3 = clock::now();
 
         h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1171,12 +1283,7 @@ struct XrtNpuLinearExecutor::Impl {
         timed_dispatches += 1;
         const auto t2 = clock::now();
 
-        const size_t y_sync_bytes = std::min<size_t>(
-            decode_bo_y.bo().size(),
-            round_up(static_cast<size_t>(pm.out_valid) * sizeof(bf16_t), 4096));
-        decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
-        const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
-        std::memcpy(y, bo_y, static_cast<size_t>(pm.out_valid) * sizeof(bf16_t));
+        sync_decode_y(y, static_cast<size_t>(pm.out_valid));
         const auto t3 = clock::now();
 
         h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1701,6 +1808,273 @@ struct XrtNpuLinearExecutor::Impl {
         ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
         d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
+
+    npu_app& get_or_build_mla_decode_app(uint32_t stripe_start, uint32_t k_blocks) {
+        const MlaDecodeKey key{stripe_start, k_blocks};
+        auto it = mla_decode_apps.find(key);
+        if (it != mla_decode_apps.end()) {
+            return it->second;
+        }
+        npu_app app = decode_gemv_mgr->create_app();
+        build_mla_decode_seq(app.seq(), stripe_start, k_blocks);
+        auto [inserted, _] = mla_decode_apps.emplace(key, std::move(app));
+        return inserted->second;
+    }
+
+    void sync_mla_decode_kv_locked(
+        size_t mla_layer_idx,
+        const bf16_t* cache_base,
+        size_t latent_width,
+        size_t dirty_begin,
+        size_t dirty_end) {
+        if (!mla_decode_enabled || mla_layer_idx >= mla_decode_kv_layers.size() ||
+            dirty_end <= dirty_begin || latent_width != kMlaDecLatentWidth) {
+            return;
+        }
+        auto& layer = mla_decode_kv_layers[mla_layer_idx];
+        const size_t need_stripes = (dirty_end + kMlaDecStripeTokens - 1) / kMlaDecStripeTokens;
+        bool full_repack = false;
+        if (need_stripes > layer.cap_stripes) {
+            const size_t grown = std::max<size_t>(64, std::max(need_stripes, layer.cap_stripes * 2));
+            layer.bo = decode_gemv_mgr->create_bo_buffer<uint16_t>(grown * kMlaDecStripeBf16);
+            layer.bo.memset(0);
+            layer.cap_stripes = grown;
+            layer.runs.clear();
+            dirty_begin = 0;
+            full_repack = true;
+        }
+
+        uint16_t* dst = layer.bo.data();
+        const size_t n_tok = dirty_end - dirty_begin;
+        if (n_tok >= 256) {
+            const size_t grain = std::max<size_t>(16, n_tok / (pool.num_threads() * 2));
+            pool.parallel_for(n_tok, grain, [&](size_t tb, size_t te) {
+                for (size_t i = tb; i < te; ++i) {
+                    const size_t t = dirty_begin + i;
+                    const bf16_t* src = cache_base + t * kMlaDecLatentWidth;
+                    std::memcpy(
+                        dst + mla_decode_token_bf16_offset(t),
+                        src,
+                        kMlaDecLatentWidth * sizeof(bf16_t));
+                }
+            });
+        } else {
+            for (size_t t = dirty_begin; t < dirty_end; ++t) {
+                const bf16_t* src = cache_base + t * kMlaDecLatentWidth;
+                std::memcpy(
+                    dst + mla_decode_token_bf16_offset(t),
+                    src,
+                    kMlaDecLatentWidth * sizeof(bf16_t));
+            }
+        }
+
+        if (full_repack || n_tok >= kMlaDecStripeTokens) {
+            const size_t start_stripe = dirty_begin / kMlaDecStripeTokens;
+            const size_t byte_off = (start_stripe * kMlaDecStripeBf16 * sizeof(uint16_t)) & ~size_t(4095);
+            const size_t end_bytes = need_stripes * kMlaDecStripeBf16 * sizeof(uint16_t);
+            const size_t sync_len = std::min<size_t>(
+                layer.bo.bo().size() - byte_off,
+                round_up(end_bytes - byte_off, 4096));
+            if (sync_len > 0) {
+                layer.bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, sync_len, byte_off);
+            }
+        } else {
+            size_t min_byte = SIZE_MAX;
+            size_t max_byte = 0;
+            for (size_t t = dirty_begin; t < dirty_end; ++t) {
+                const size_t b0 = mla_decode_token_bf16_offset(t) * sizeof(uint16_t);
+                const size_t b1 = b0 + kMlaDecLatentWidth * sizeof(uint16_t);
+                min_byte = std::min(min_byte, b0);
+                max_byte = std::max(max_byte, b1);
+            }
+            if (min_byte < max_byte) {
+                const size_t page_off = min_byte & ~size_t(4095);
+                const size_t sync_len = std::min<size_t>(
+                    layer.bo.bo().size() - page_off,
+                    round_up(max_byte - page_off, 4096));
+                if (sync_len > 0) {
+                    layer.bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, sync_len, page_off);
+                }
+            }
+        }
+    }
+
+    bool execute_mla_decode_locked(
+        size_t mla_layer_idx,
+        const bf16_t* q_full_32x576,
+        const bf16_t* cache_base,
+        size_t kv_len,
+        float softmax_scale,
+        float* attn_lat_32x512_out) {
+        if (!mla_decode_enabled || mla_layer_idx >= mla_decode_kv_layers.size() ||
+            kv_len < kMlaDecStripeTokens) {
+            return false;
+        }
+        auto& layer = mla_decode_kv_layers[mla_layer_idx];
+        const size_t total_stripes = kv_len / kMlaDecStripeTokens;
+        if (total_stripes > layer.cap_stripes || total_stripes == 0) {
+            return false;
+        }
+
+        using clock = std::chrono::steady_clock;
+        constexpr size_t kNHeads = 32;
+        std::array<float, kNHeads> m_tot{};
+        std::array<float, kNHeads> l_tot{};
+        m_tot.fill(-INFINITY);
+        l_tot.fill(0.0f);
+        std::memset(attn_lat_32x512_out, 0, kNHeads * kMlaDecKvLora * sizeof(float));
+
+        uint32_t scale_bits = 0;
+        std::memcpy(&scale_bits, &softmax_scale, sizeof(uint32_t));
+
+        for (size_t stripe_start = 0; stripe_start < total_stripes; stripe_start += kMlaDecMaxChunkStripes) {
+            const uint32_t chunk_stripes = static_cast<uint32_t>(
+                std::min<size_t>(kMlaDecMaxChunkStripes, total_stripes - stripe_start));
+            timed_npu_calls += 1;
+
+            const auto t0 = clock::now();
+            auto* bo_x_base = reinterpret_cast<bf16_t*>(decode_bo_x.data());
+            for (uint32_t p = 0; p < kMlaDecPasses; ++p) {
+                bf16_t* slot = bo_x_base + p * kDecodeGemvSlotBf16;
+                write_decode_header(slot, chunk_stripes, kMlaDecHeadsPerPass, 3, scale_bits);
+                std::memcpy(
+                    slot + kDecodeGemvHeaderBf16,
+                    q_full_32x576 + p * kMlaDecHeadsPerPass * kMlaDecLatentWidth,
+                    static_cast<size_t>(kMlaDecHeadsPerPass) * kMlaDecLatentWidth * sizeof(bf16_t));
+            }
+            const size_t x_sync_bytes = std::min<size_t>(
+                decode_bo_x.bo().size(),
+                round_up(static_cast<size_t>(kMlaDecPasses) * kDecodeGemvSlotBf16 * sizeof(bf16_t), 4096));
+            decode_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+            const auto t1 = clock::now();
+
+            const MlaDecodeKey key{static_cast<uint32_t>(stripe_start), chunk_stripes};
+            auto run_it = layer.runs.find(key);
+            if (run_it == layer.runs.end()) {
+                npu_app& app = get_or_build_mla_decode_app(key.stripe_start, key.k_blocks);
+                run_it = layer.runs.emplace(key, app.create_run(mla_decode_bo_y, layer.bo, decode_bo_x)).first;
+            }
+            run_it->second.start();
+            flm::npu::wait_for_completion(run_it->second, "raon_mla_decode");
+            dispatch_count.fetch_add(1, std::memory_order_relaxed);
+            timed_dispatches += 1;
+            const auto t2 = clock::now();
+
+            const size_t y_sync_bytes = std::min<size_t>(
+                mla_decode_bo_y.bo().size(),
+                round_up(static_cast<size_t>(kMlaDecPasses) * kMlaDecYPassBf16 * sizeof(bf16_t), 4096));
+            mla_decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+
+            const auto* bo_y = reinterpret_cast<const bf16_t*>(mla_decode_bo_y.data());
+            for (uint32_t p = 0; p < kMlaDecPasses; ++p) {
+                const bf16_t* pass_y = bo_y + p * kMlaDecYPassBf16;
+                for (uint32_t col = 0; col < kColumns; ++col) {
+                    const bf16_t* col_y = pass_y + col * kMlaDecYPerColBf16;
+                    const bf16_t* meta_base = col_y + 64 * kLmHeadMPerCol;
+                    for (uint32_t row = 0; row < 4; ++row) {
+                        const float* meta = reinterpret_cast<const float*>(meta_base + row * 32);
+                        for (uint32_t lh = 0; lh < kMlaDecHeadsPerPass; ++lh) {
+                            const float m_c = meta[lh];
+                            const float l_c = meta[kMlaDecHeadsPerPass + lh];
+                            if (!(l_c > 0.0f)) continue;
+
+                            const size_t h = p * kMlaDecHeadsPerPass + lh;
+                            const float m_new = std::max(m_tot[h], m_c);
+                            const float alpha_old = (l_tot[h] > 0.0f) ? std::exp(m_tot[h] - m_new) : 0.0f;
+                            const float w_new = l_c * std::exp(m_c - m_new);
+                            const __m512 va_old = _mm512_set1_ps(alpha_old);
+                            const __m512 vw_new = _mm512_set1_ps(w_new);
+                            float* y_dst = attn_lat_32x512_out + h * kMlaDecKvLora;
+
+                            for (uint32_t c = 0; c < 16; ++c) {
+                                const bf16_t* o_src = col_y + (lh * 16 + c) * kLmHeadMPerCol + row * 32;
+                                float* yd = y_dst + c * 32;
+                                _mm512_storeu_ps(
+                                    yd,
+                                    _mm512_fmadd_ps(
+                                        vw_new, load_bf16_16_as_f32_v(o_src),
+                                        _mm512_mul_ps(va_old, _mm512_loadu_ps(yd))));
+                                _mm512_storeu_ps(
+                                    yd + 16,
+                                    _mm512_fmadd_ps(
+                                        vw_new, load_bf16_16_as_f32_v(o_src + 16),
+                                        _mm512_mul_ps(va_old, _mm512_loadu_ps(yd + 16))));
+                            }
+                            l_tot[h] = l_tot[h] * alpha_old + w_new;
+                            m_tot[h] = m_new;
+                        }
+                    }
+                }
+            }
+            const auto t3 = clock::now();
+
+            h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        }
+
+        // Exact tail tokens [total_stripes * 128 .. kv_len) on CPU (< 128 tokens)
+        const size_t tail_begin = total_stripes * kMlaDecStripeTokens;
+        if (tail_begin < kv_len && cache_base != nullptr) {
+            const size_t tail_len = kv_len - tail_begin;
+            alignas(64) float q_f32[kMlaDecLatentWidth];
+            alignas(64) float tail_scores[kMlaDecStripeTokens];
+            for (size_t h = 0; h < kNHeads; ++h) {
+                const bf16_t* qh = q_full_32x576 + h * kMlaDecLatentWidth;
+                for (size_t r = 0; r < kMlaDecLatentWidth; r += 16) {
+                    _mm512_storeu_ps(q_f32 + r, load_bf16_16_as_f32_v(qh + r));
+                }
+                float m_t = -INFINITY;
+                for (size_t s = 0; s < tail_len; ++s) {
+                    const bf16_t* kv = cache_base + (tail_begin + s) * kMlaDecLatentWidth;
+                    __m512 acc0 = _mm512_setzero_ps();
+                    __m512 acc1 = _mm512_setzero_ps();
+                    for (size_t r = 0; r < kMlaDecLatentWidth; r += 32) {
+                        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_f32 + r), load_bf16_16_as_f32_v(kv + r), acc0);
+                        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_f32 + r + 16), load_bf16_16_as_f32_v(kv + r + 16), acc1);
+                    }
+                    const float sv = hsum_f32_v(_mm512_add_ps(acc0, acc1)) * softmax_scale;
+                    tail_scores[s] = sv;
+                    if (sv > m_t) m_t = sv;
+                }
+                const float m_new = std::max(m_tot[h], m_t);
+                const float alpha_old = (l_tot[h] > 0.0f) ? std::exp(m_tot[h] - m_new) : 0.0f;
+                float* y_dst = attn_lat_32x512_out + h * kMlaDecKvLora;
+                const __m512 va_old = _mm512_set1_ps(alpha_old);
+                for (size_t r = 0; r < kMlaDecKvLora; r += 16) {
+                    _mm512_storeu_ps(y_dst + r, _mm512_mul_ps(va_old, _mm512_loadu_ps(y_dst + r)));
+                }
+                double l_tail = 0.0;
+                for (size_t s = 0; s < tail_len; ++s) {
+                    const float w = std::exp(tail_scores[s] - m_new);
+                    l_tail += static_cast<double>(w);
+                    const __m512 vw = _mm512_set1_ps(w);
+                    const bf16_t* kv = cache_base + (tail_begin + s) * kMlaDecLatentWidth;
+                    for (size_t r = 0; r < kMlaDecKvLora; r += 32) {
+                        _mm512_storeu_ps(
+                            y_dst + r,
+                            _mm512_fmadd_ps(vw, load_bf16_16_as_f32_v(kv + r), _mm512_loadu_ps(y_dst + r)));
+                        _mm512_storeu_ps(
+                            y_dst + r + 16,
+                            _mm512_fmadd_ps(vw, load_bf16_16_as_f32_v(kv + r + 16), _mm512_loadu_ps(y_dst + r + 16)));
+                    }
+                }
+                l_tot[h] = l_tot[h] * alpha_old + static_cast<float>(l_tail);
+                m_tot[h] = m_new;
+            }
+        }
+
+        // Normalize all 32 heads by 1 / l_tot[h]
+        for (size_t h = 0; h < kNHeads; ++h) {
+            const float inv_l = (l_tot[h] > 0.0f) ? (1.0f / l_tot[h]) : 0.0f;
+            const __m512 vinv = _mm512_set1_ps(inv_l);
+            float* y_dst = attn_lat_32x512_out + h * kMlaDecKvLora;
+            for (size_t r = 0; r < kMlaDecKvLora; r += 16) {
+                _mm512_storeu_ps(y_dst + r, _mm512_mul_ps(_mm512_loadu_ps(y_dst + r), vinv));
+            }
+        }
+        return true;
+    }
 };
 
 XrtNpuLinearExecutor::XrtNpuLinearExecutor(FixedThreadPool& pool, const XrtExecutorConfig& cfg)
@@ -1753,6 +2127,47 @@ bool XrtNpuLinearExecutor::is_decode_gemv_npu_active() const noexcept {
 
 bool XrtNpuLinearExecutor::is_mla_prefill_npu_active() const noexcept {
     return impl_->enabled && impl_->mla_prefill_enabled;
+}
+
+bool XrtNpuLinearExecutor::is_mla_decode_npu_active() const noexcept {
+    return impl_->enabled && impl_->mla_decode_enabled;
+}
+
+size_t XrtNpuLinearExecutor::mla_decode_min_kv() const noexcept {
+    return impl_->mla_decode_min_kv;
+}
+
+void XrtNpuLinearExecutor::sync_mla_decode_kv(
+    size_t mla_layer_idx,
+    const bf16_t* cache_base,
+    size_t latent_width,
+    size_t dirty_begin,
+    size_t dirty_end) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->sync_mla_decode_kv_locked(mla_layer_idx, cache_base, latent_width, dirty_begin, dirty_end);
+}
+
+void XrtNpuLinearExecutor::invalidate_mla_decode_kv() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    for (auto& layer : impl_->mla_decode_kv_layers) {
+        layer.runs.clear();
+    }
+}
+
+bool XrtNpuLinearExecutor::mla_decode_attention(
+    size_t mla_layer_idx,
+    const bf16_t* q_full_32x576,
+    const bf16_t* cache_base,
+    size_t kv_len,
+    float softmax_scale,
+    float* attn_lat_32x512_out) {
+    if (!impl_->enabled || !impl_->mla_decode_enabled || kv_len < impl_->mla_decode_min_kv ||
+        !q_full_32x576 || !attn_lat_32x512_out) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->execute_mla_decode_locked(
+        mla_layer_idx, q_full_32x576, cache_base, kv_len, softmax_scale, attn_lat_32x512_out);
 }
 
 size_t XrtNpuLinearExecutor::decode_gemv_min_bytes() const noexcept {

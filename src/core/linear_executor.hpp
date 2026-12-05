@@ -53,6 +53,36 @@ public:
     /// True if custom NPU MLA prefill attention kernel is active.
     virtual bool is_mla_prefill_npu_active() const noexcept { return false; }
 
+    /// True if fused NPU Absorbed MLA decode (`mode == 3` in `raon_decode_gemv.xclbin`) is active.
+    virtual bool is_mla_decode_npu_active() const noexcept { return false; }
+
+    /// Minimum `kv_len` to offload Absorbed MLA decode to NPU (`0` = disabled).
+    virtual size_t mla_decode_min_kv() const noexcept { return 0; }
+
+    /// Sync dirty range `[dirty_begin, dirty_end)` of layer `mla_layer_idx`'s latent KV cache to NPU BO.
+    virtual void sync_mla_decode_kv(
+        size_t /*mla_layer_idx*/,
+        const bf16_t* /*cache_base*/,
+        size_t /*latent_width*/,
+        size_t /*dirty_begin*/,
+        size_t /*dirty_end*/) {}
+
+    /// Invalidate cached device KV state across all MLA layers.
+    virtual void invalidate_mla_decode_kv() {}
+
+    /// Absorbed MLA decode attention on NPU (`kv_len >= mla_decode_min_kv()`).
+    /// `q_full_32x576` holds concatenated `[q_abs (512), q_pe (64)]` in BF16 for all 32 heads.
+    /// Writes `attn_lat_32x512_out` in FP32. Returns false to fall back to CPU Shared-KV.
+    virtual bool mla_decode_attention(
+        size_t /*mla_layer_idx*/,
+        const bf16_t* /*q_full_32x576*/,
+        const bf16_t* /*cache_base*/,
+        size_t /*kv_len*/,
+        float /*softmax_scale*/,
+        float* /*attn_lat_32x512_out*/) {
+        return false;
+    }
+
     /// Minimum `Q4_K` matrix size (bytes) offloaded at `M = 1` decode (`0` = all sizes).
     virtual size_t decode_gemv_min_bytes() const noexcept { return 0; }
 

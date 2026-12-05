@@ -148,3 +148,44 @@ Tree nodes store O(1) `19.27 MiB` RDA+ShortConv snapshot + delta-only MLA KV (`6
 | **Req 2 (Hit World+FactionA):** `World + Faction A + NPC 2` | `4,923` | **`4,096 / 4,096`** (`zero_copy_mla=4096`, **`1.00 ms`**) | **1.880 s** (`2,618.5 tok/s`, **4.56x**) | `17.66 tok/s` | `3,564 ms` |
 | **Req 3 (Hit World):** `World + Faction B + NPC 3` | `4,775` | **`3,072 / 4,096`** (`zero_copy_mla=3072`) | **3.649 s** (`1,308.5 tok/s`, **2.35x**) | `18.32 tok/s` | `4,722 ms` |
 | **Req 4 (Return NPC 1):** `World + Faction A + NPC 1 + Reply + Followup` | `4,964` | **`4,096 / 4,096`** (`zero_copy_mla=3725`, **`1.32 ms`**) | **1.960 s** (`2,533.0 tok/s`, **4.38x**) | `20.27 tok/s` | `2,582 ms` |
+
+---
+
+## 6. Milestone 5C Results (Zero-Switch NPU MLA Decode, Window-Grouped Split-KV & Determinism Fix)
+
+### 6.1 Zero-Switch Fused NPU Absorbed MLA Decode (`mode == 3` in `raon_decode_gemv.xclbin`)
+
+- **Design:** Fused Absorbed MLA Decode (`mode == 3`) directly into `kernels/raon_decode_gemv/kernel/qmm.cc` alongside `mode == 0` (`Q4_K` GEMV), `mode == 1` (Fused SwiGLU MLP), and `mode == 2` (`Q8_NPU` `lm_head`). All decode kernels run inside a single persistent XRT `hw_context` with **zero context switches**.
+- **Geometry & Streaming:** Processes 4 heads/pass × 8 passes (32 heads) and streams `128` latent KV tokens per stripe across the 32 AIE2p cores (4 tokens/core/block, reused `4,736 B` Ping/Pong buffers, static `.bss` `mla_o_acc[4 * 512]`, `aie::exp2<bf16>` online softmax, and FP32 `(m, l)` metadata merged across stripes in AVX-512 on host). Incremental KV synchronization (`mla_kv_dirty_from_`) packs and 4 KiB-page-syncs only dirty suffix stripes plus tail handling.
+- **Direct NPU vs CPU Unit Parity & Latency (`tests/test_raon_core.cpp`, `RAON_GAME_MODE=1` vs Default):**
+  - `kv_len = 512`: `cos = 0.999541`, NPU **`0.6372 ms`** (vs CPU `1.99–2.22 ms`)
+  - `kv_len = 2,048`: `cos = 0.999623`, NPU **`1.3805 ms`** (vs CPU `5.16–7.55 ms`)
+  - `kv_len = 2,049` (128-tok stripe + 1 CPU tail token): `cos = 0.999622`, NPU **`1.397 ms`**
+  - `kv_len = 8,237`: `cos = 0.999732`, NPU **`4.597 ms`** (vs E-core CPU `35.79 ms`, **7.78x**)
+  - `kv_len = 16,384`: `cos = 0.999785`, NPU **`8.7487 ms`** (vs E-core CPU `87.04 ms`, **9.95x**; Default CPU `44.88 ms`, **5.12x**)
+  - `kv_len = 65,536`: `cos = 0.999913`, NPU **`33.6908 ms`** (vs E-core CPU `275.88 ms`, **8.19x**; Default CPU `181.09 ms`, **5.37x**)
+- **Calibrated Dispatch Crossovers (`RAON_MLA_DECODE_NPU_MIN_KV`):**
+  - End-to-end measurement showed that on **Default Mode** (all P+E cores), L2-tiled CPU Shared-KV beats 8-pass NPU MLA decode at 8K (`18.80 tok/s`) and 16K (`12.05 tok/s`) because per-token absorbed Q (`32×512`) still dominates at medium context, so Default Mode sets **`mla_decode_min_kv = 32,768`**.
+  - On **`RAON_GAME_MODE=1`** (4× Zen 5c E-cores only, P-cores reserved for game), NPU MLA decode (`mode == 3`) beats E-core Shared-KV at both 8K (**`15.47 tok/s`** vs `14.73`, `+5.0%`) and 16K (**`10.48 tok/s`**, `mla_attn=472.14 ms` vs `9.04 tok/s`, `612.8 ms`, **`+15.9%`**) while keeping CPU load minimal, so `RAON_GAME_MODE=1` auto-calibrates **`mla_decode_min_kv = 4,096`**.
+
+### 6.2 Window-Grouped Split-KV Prefill (`RAON_MLA_KV_WIN_GROUP=2` + Persistent Scratch)
+
+- Batches `G = 2` consecutive KV windows inside `RaonModel::run_mla_unabsorbed_batch` on `mm_rtm2_glu` before switching to `raon_mla_prefill` (cutting `mm_rtm2_glu <-> raon_mla_prefill` `hw_context` switches by **50%** across long prompts) and reuses persistent `prefill_scratch_.kv_lat_win` / `kv_exp_group` buffers to eliminate per-chunk 128 MiB OS page faults.
+- **Measured End-to-End Prefill (post-fix release suite):**
+  - **Default Mode:** `L = 512: 884.89 tok/s`, `L = 4096: 763.01 tok/s`, **`L = 8192: 734.20 tok/s`**, **`L = 16384: 655.19 tok/s`** (**+31.6%** over M5A `498.0 tok/s`), Prefix Cache Turn 2 (`3,072 / 3,328` reused) = **`8.72x`** (`cos = 1`).
+  - **`RAON_GAME_MODE=1`:** `L = 512: 671.47 tok/s`, `L = 4096: 624.59 tok/s`, **`L = 8192: 634.39 tok/s`**, **`L = 16384: 519.75 tok/s`**, Prefix Cache Turn 2 = **`8.71x`** (`cos = 1`).
+
+### 6.3 Root-Cause Fix for Intermittent NPU `checkpoint()/restore()` Bit-Diff
+
+- **Symptom:** CPU-only runs were 100% deterministic across `restore()`, while NPU decode runs intermittently failed bit-identity (`ndiff ~242K–255K / 259,840`, `argmax1 == argmax2`) on `restore(); forward()`.
+- **Root Cause:** Sub-layer tracing + back-to-back probes in `execute_decode_gemv_locked` and `execute_decode_mlp_locked` showed that every mismatch originated in 1536-row (`3,072 B`) decode outputs in `decode_bo_y`, where `bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, 0)` on Windows XRT intermittently left the tail (`idx=1520..1535`, bytes `3040..3071`) or head (`idx=0..15`) cache line holding the prior call's `decode_bo_y` contents.
+- **Fix:** Added `sync_decode_y()` in `src/core/xrt_linear_executor.cpp` enforcing `kMinFromDeviceSyncBytes = 16384` (matching normal >=16 KiB NPU BO readbacks) alongside `normal_cache` on S2MM descriptors in `append_decode_gemv_seq`. Verified across **15/15** `RAON_GAME_MODE=1` runs + **5/5** Default Mode runs (**300/300** consecutive `restore()` checks bit-exact, zero throughput regression) and added an alternating-input determinism test for `decode_mlp` in `tests/test_raon_core.cpp`.
+
+### 6.4 Live `flm.exe serve --ctx-len 65536` (`RAON_GAME_MODE=1`) M5C Verification
+
+| Request (`/v1/chat/completions`, `temp=0`, `--ctx-len 65536`, `RAON_GAME_MODE=1`) | Prompt Tokens | Notes / Cache Behavior | Prefill Speed (TTFT) | Decode Speed |
+|---|---:|---|---:|---:|
+| **8K Chronicle (`max_tokens=32`)** | `8,018` | `G=2` Split-KV prefill + NPU MLA decode (`min_kv=4096`), `kv 8049/65536` | **`589.29 tok/s`** (`13.606 s`) | **`16.39 tok/s`** |
+| **8K QA (`max_tokens=160`)** | `7,877` | Full reasoning + exact answer (`stop`), `kv 7980/65536` | **`599.76 tok/s`** (`13.134 s`) | **`16.20 tok/s`** (`104 tok`) |
+| **Multi-Entity RPG Prefix Hit** | `2,993` | `prefix_cache HIT: reused=2048/2993 tok (zero_copy_mla=2048)` | **`1,774.80 tok/s`** (`1.686 s`) | **`21.10 tok/s`** |
+
