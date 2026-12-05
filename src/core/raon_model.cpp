@@ -301,6 +301,7 @@ void RaonModel::prepare_weights_for_executor() {
         linear_->prepare_q4k_weight(lm_head_q4k_);
     }
     const bool fused_glu = linear_->supports_fused_swiglu();
+    const bool fused_dec_mlp = linear_->supports_fused_decode_mlp();
     for (const auto& lw : layers_) {
         if (fused_glu) {
             linear_->prepare_q4k_swiglu_weight(lw.mlp_gate_up);
@@ -308,6 +309,9 @@ void RaonModel::prepare_weights_for_executor() {
             linear_->prepare_q4k_weight(lw.mlp_gate_up);
         }
         linear_->prepare_q4k_weight(lw.mlp_down);
+        if (fused_dec_mlp) {
+            linear_->prepare_q4k_decode_mlp(lw.mlp_gate_up, lw.mlp_down);
+        }
         if (lw.is_rda) {
             linear_->prepare_q4k_weight(lw.rda.qkvgf_a_proj);
             linear_->prepare_q4k_weight(lw.rda.o_proj);
@@ -2063,13 +2067,18 @@ const bf16_t* RaonModel::step_token(int32_t token_id, bool emit_logits, const La
         if (prof) profile_.mhc_ms += ms_since(t_m1, clock::now());
 
         const auto t_mlp0 = prof ? clock::now() : clock::time_point{};
-        linear_->linear_q4k(branch_in_buf_.data(), lw.mlp_gate_up, mlp_gate_up_buf_.data(), 1);
-        for (size_t i = 0; i < I; ++i) {
-            const float g = silu_f32(bf16_to_f32(mlp_gate_up_buf_[i]));
-            const float u = bf16_to_f32(mlp_gate_up_buf_[I + i]);
-            mlp_act_buf_[i] = f32_to_bf16_rne(g * u);
+        if (linear_->supports_fused_decode_mlp()) {
+            linear_->linear_q4k_decode_mlp(
+                branch_in_buf_.data(), lw.mlp_gate_up, lw.mlp_down, branch_out_buf_.data());
+        } else {
+            linear_->linear_q4k(branch_in_buf_.data(), lw.mlp_gate_up, mlp_gate_up_buf_.data(), 1);
+            for (size_t i = 0; i < I; ++i) {
+                const float g = silu_f32(bf16_to_f32(mlp_gate_up_buf_[i]));
+                const float u = bf16_to_f32(mlp_gate_up_buf_[I + i]);
+                mlp_act_buf_[i] = f32_to_bf16_rne(g * u);
+            }
+            linear_->linear_q4k(mlp_act_buf_.data(), lw.mlp_down, branch_out_buf_.data(), 1);
         }
-        linear_->linear_q4k(mlp_act_buf_.data(), lw.mlp_down, branch_out_buf_.data(), 1);
         if (prof) profile_.mlp_ms += ms_since(t_mlp0, clock::now());
 
         const auto t_m2 = prof ? clock::now() : clock::time_point{};

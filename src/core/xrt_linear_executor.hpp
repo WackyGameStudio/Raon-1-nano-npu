@@ -20,6 +20,13 @@ struct XrtExecutorConfig {
     /// Optional path to custom Raon `raon_lm_head_q8.xclbin` bitstream (`Q8_NPU`, D=1536).
     std::string lm_head_xclbin_path;
 
+    /// Optional path to unified custom `raon_decode_gemv.xclbin` (`Q4_K` M=1 + fused MLP + `Q8_NPU` `lm_head`).
+    std::string decode_gemv_xclbin_path;
+
+    /// Minimum `Q4_K` matrix size (bytes) to offload at `M = 1` on `raon_decode_gemv.xclbin`
+    /// (override at runtime via `RAON_DECODE_NPU_MIN_MB`).
+    size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
+
     /// Minimum token batch M to dispatch on NPU (`m_tokens < npu_min_tokens`
     /// falls back to CpuAvx512LinearExecutor). Can be overridden at runtime via
     /// the `RAON_NPU_MIN_M` environment variable (`0` disables NPU offload).
@@ -47,11 +54,14 @@ public:
 
     void prepare_q4k_weight(const Q4KView& w) override;
     void prepare_q4k_swiglu_weight(const Q4KView& w) override;
+    void prepare_q4k_decode_mlp(const Q4KView& gate_up, const Q4KView& down) override;
     void prepare_q8_npu_weight(const Q8NpuView& w) override;
 
     bool is_npu_active() const noexcept override;
     bool is_lm_head_npu_active() const noexcept override;
+    bool is_decode_gemv_npu_active() const noexcept override;
     bool supports_fused_swiglu() const noexcept override;
+    bool supports_fused_decode_mlp() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
     NpuTimingStats npu_timing_stats() const noexcept override;
     void reset_npu_timing() noexcept override;
@@ -61,6 +71,9 @@ public:
 
     void linear_q4k_swiglu(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
+
+    void linear_q4k_decode_mlp(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) override;
 
     void linear_q8_npu(
         const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) override;

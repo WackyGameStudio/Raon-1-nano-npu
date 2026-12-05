@@ -37,6 +37,19 @@ public:
     /// True if LM head (`Q8_NPU` GEMV) is hardware-accelerated on NPU.
     virtual bool is_lm_head_npu_active() const noexcept { return false; }
 
+    /// True if custom unified decode GEMV (`Q4_K` M=1 + fused MLP + `Q8_NPU` `lm_head`) is active.
+    virtual bool is_decode_gemv_npu_active() const noexcept { return false; }
+
+    /// Optional hook to pre-pack fused decode Gate+Up+Down MLP weights (`M = 1`).
+    virtual void prepare_q4k_decode_mlp(const Q4KView& /*gate_up*/, const Q4KView& /*down*/) {}
+
+    /// True if single-dispatch fused decode MLP (`gate_up + SwiGLU + down`) is active.
+    virtual bool supports_fused_decode_mlp() const noexcept { return false; }
+
+    /// Fused M=1 decode MLP: `y = down @ (silu(gate) * up)`.
+    virtual void linear_q4k_decode_mlp(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y);
+
     /// Total number of NPU kernel dispatches executed so far.
     virtual uint64_t npu_dispatch_count() const noexcept { return 0; }
 

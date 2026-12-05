@@ -227,6 +227,14 @@ void ILinearExecutor::linear_q4k_swiglu(
     }
 }
 
+void ILinearExecutor::linear_q4k_decode_mlp(
+    const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) {
+    const size_t half = gate_up.rows / 2;
+    std::vector<bf16_t> act(half);
+    linear_q4k_swiglu(x, gate_up, act.data(), 1);
+    linear_q4k(act.data(), down, y, 1);
+}
+
 void CpuAvx512LinearExecutor::linear_q8_npu(
     const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) {
     std::vector<float> x_f32(m_tokens * w.cols);

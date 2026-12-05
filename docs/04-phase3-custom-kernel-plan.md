@@ -144,6 +144,40 @@ Built natively via WSL2 `Ubuntu-24.04` using pinned `mlir-aie` (`4143812c93bf205
   - `352-tok` Korean prefill (`32 gen tok`): prefill **`420.06 tok/s`**, decode **`19.23 tok/s`**.
 
 ### 5.3 Next Track 3B Milestones
-1. **Custom Kernel 1b — `Q4_K` Decode GEMV (`mlp`, `rda_proj`, `mla_proj`):** Currently accounting for `~1,041 ms` (`67.7%`) of `decode_32_at_512` (`mlp = 661.9 ms`, `rda_proj = 274.9 ms`, `mla_proj = 104.3 ms`); moving decode projections to NPU lifts decode from `20.8–24.6 tok/s` toward **35–45+ tok/s**.
+1. **Custom Kernel 1b — `Q4_K` Decode GEMV (`mlp`, `rda_proj`, `mla_proj`):** Completed below in Section 6 (`raon_decode_gemv.xclbin`).
 2. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`):** Targets the `6.84 s` (`46.2%`) `mla_attn` bottleneck at `L = 4096`.
 3. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`C=16` WY Vector-Decay):** Targets the `3.27 s` (`22.1%`) `rda_core` bottleneck at `L = 4096`.
+
+---
+
+## 6. Track 3B Milestone 2 Results: Unified `raon_decode_gemv.xclbin`
+
+Built natively via WSL2 `Ubuntu-24.04` (`mlir-aie` + Peano `llvm-aie==22.0.0.2026090201+a36c62b9` + `xclbinutil 2.29.0`) from `kernels/raon_decode_gemv/` into a single unified XRT context bitstream (`274 KB`, staged at `build/bundle/xclbins/raon_decode_gemv.xclbin`). All three decode modes execute inside one hardware context without `~2.7 ms` inter-context switches:
+- `mode = 0`: arbitrary-shape `Q4_K` `M = 1` GEMV (`K <= 6144`, `K % 256 == 0`, `N % 32 == 0`).
+- `mode = 1`: `Q4_K` Fused SwiGLU (`mlp_gate_up` -> non-LUT vector `getSiluBf16_nonLUT`), chained via DDR Slot 1 directly into `mode = 0` (`mlp_down`) so an entire MLP block runs in **1 XRT dispatch**.
+- `mode = 2`: `Q8_NPU` 2-slot `lm_head` (`4736 B × 2` per `32×256` block).
+- 64-byte header alignment (`HEADER_BF16 = 32`) ensures `x_data` satisfies AIE2p 512-bit vector load alignment (`addr & ~0x3F`).
+
+### 6.1 Unit Parity, Threshold Tuning & End-to-End Verification (`DECODE 32tok @ctx=512`)
+- **Direct Unified Decode Unit Parity (`raon_core_test.exe`):**
+  - Plain `Q4_K` GEMV across all 7 projection shapes (`ple_emb_proj`, `rda.qkvgf_a`, `rda.o_proj`, `mla.qkv_a_g`, `mla.q_b`, `mla.o_proj`, `mlp.down`): **`cos = 0.999992–0.999994`**.
+  - Fused Chained Decode MLP (`layer0` `1536 -> 6144 -> 1536`, single dispatch): **`cos = 0.99992`** (`0.367 ms` NPU vs `0.373 ms` warm L3 CPU).
+  - Unified 2-slot `Q8_NPU` `lm_head` (4 trials): **`cos = 0.999992`**, **`argmax` 100% identical** (`6.91–7.24 ms` NPU vs `8.26–9.68 ms` CPU).
+- **`RAON_DECODE_NPU_MIN_MB` Empirical Sweep (`DECODE 32tok @ctx=512`):**
+  - `100 MB` (fused MLP + `lm_head` only): `27.10 tok/s` (`1180.72 ms`)
+  - `6 MB` (`rda.qkvgf_a` + fused MLP + `lm_head`): `29.54 tok/s` (`1083.15 ms`)
+  - **`3 MB` (default, `>= 3 MiB` Q4_K + fused MLP + `lm_head`):** **`30.04 tok/s`** (`1065.10 ms`; `mlp = 302.74 ms` down `2.19x` from `661.87 ms`, `rda_proj = 187.55 ms` down `1.47x` from `274.86 ms`, `mla_proj = 91.36 ms`, `lm = 214.46 ms`)
+  - `0 MB` (all aligned `Q4_K`, including `< 3 MiB` `rda.o_proj` & `mla.q_b`): `29.75 tok/s` (`1075.54 ms`)
+- **Full Suite (`ALL RAON_CORE C++ TESTS PASSED`, default `3 MB`):**
+  - `npu_active=true, lm_head_npu_active=true, decode_gemv_npu_active=true`, prefill `top1 = 171038 == oracle`, `checkpoint()/restore()` bit-exact, **312 consecutive NPU launches** PASS.
+  - Short 23-tok greedy decode: **`32.28 tok/s`** (`712.53 ms`, greedy IDs bit-identical to Milestone 1).
+  - Prefill benchmarks (`L = 512`: `444.49 tok/s` / `1151.88 ms`; `L = 2048`: `359.39 tok/s` / `5698.56 ms`; `L = 4096`: `279.05 tok/s` / `14678.4 ms`).
+- **Live `flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --ctx-len 8192`:**
+  - Startup verified: `[raon1-nano-npu] XRT NPU offload active (mm.xclbin: mm_rtm2_glu.xclbin, decode_gemv: raon_decode_gemv.xclbin)`.
+  - `short_ko` (`20 prompt -> 12 tok`): `"한국의 수도는 서울입니다."`, **`decoding_speed_tps = 33.26 tok/s`**.
+  - `long_200plus` (`30 prompt -> 256 tok`): coherent Korean technical output, **`decoding_speed_tps = 30.90 tok/s`** (`+48.0%` vs Milestone 1's `20.87 tok/s`).
+  - `352-tok` Korean prefill (`32 gen tok`): **`prefill_speed_tps = 430.47 tok/s`**, **`decoding_speed_tps = 31.37 tok/s`**.
+
+### 6.2 Remaining Track 3B Prefill Targets
+1. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`):** Targets the `6.84 s` (`46.6%`) `mla_attn` bottleneck at `L = 4096`.
+2. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`C=16` WY Vector-Decay):** Targets the `3.17 s` (`21.6%`) `rda_core` bottleneck at `L = 4096`.

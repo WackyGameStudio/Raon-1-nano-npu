@@ -228,6 +228,158 @@ bool run_lm_head_unit_test(
     std::cout << "[PASS] Direct NPU vs CPU Q8_NPU lm_head unit parity\n";
     return true;
 }
+
+bool run_decode_gemv_unit_tests(
+    const std::filesystem::path& model_dir,
+    const std::string& mm_xclbin_path,
+    const std::string& decode_gemv_xclbin_path) {
+    raon::Q4NXReader q4nx;
+    q4nx.open((model_dir / "model.q4nx").string());
+
+    raon::FixedThreadPool pool(8);
+    raon::CpuAvx512LinearExecutor cpu_exec(pool);
+
+    raon::XrtExecutorConfig cfg;
+    cfg.mm_xclbin_path = mm_xclbin_path;
+    cfg.decode_gemv_xclbin_path = decode_gemv_xclbin_path;
+    cfg.decode_gemv_min_bytes = 0;  // benchmark every decode shape in unit test
+    cfg.npu_min_tokens = 16;
+    raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
+    if (!npu_exec.is_decode_gemv_npu_active()) {
+        std::cerr << "FAIL: is_decode_gemv_npu_active() returned false\n";
+        return false;
+    }
+
+    struct Case {
+        std::string name;
+        raon::Q4KView view;
+    };
+    const std::vector<Case> cases = {
+        {"ple_emb_proj", q4nx.get_q4k("model.per_layer_inputs.embedding_projection")},
+        {"layer0.rda.qkvgf_a", q4nx.get_q4k("model.layers.0.self_attn.qkvgf_a_proj.weight")},
+        {"layer0.rda.o_proj", q4nx.get_q4k("model.layers.0.self_attn.o_proj.weight")},
+        {"layer3.mla.qkv_a_g", q4nx.get_q4k("model.layers.3.self_attn.qkv_a_g_proj.weight")},
+        {"layer3.mla.q_b", q4nx.get_q4k("model.layers.3.self_attn.q_b_proj.weight")},
+        {"layer3.mla.o_proj", q4nx.get_q4k("model.layers.3.self_attn.o_proj.weight")},
+        {"layer0.mlp.down", q4nx.get_q4k("model.layers.0.mlp.down_proj.weight")},
+    };
+
+    for (const auto& c : cases) {
+        npu_exec.prepare_q4k_weight(c.view);
+    }
+
+    std::mt19937 rng(20261205);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    constexpr int kWarmup = 2;
+    constexpr int kIters = 8;
+
+    for (const auto& c : cases) {
+        std::vector<raon::bf16_t> x(c.view.cols);
+        for (auto& v : x) v = raon::f32_to_bf16_rne(dist(rng));
+        std::vector<raon::bf16_t> y_cpu(c.view.rows);
+        std::vector<raon::bf16_t> y_npu(c.view.rows);
+
+        for (int i = 0; i < kWarmup; ++i) cpu_exec.linear_q4k(x.data(), c.view, y_cpu.data(), 1);
+        const auto tc0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) cpu_exec.linear_q4k(x.data(), c.view, y_cpu.data(), 1);
+        const auto tc1 = std::chrono::steady_clock::now();
+
+        for (int i = 0; i < kWarmup; ++i) npu_exec.linear_q4k(x.data(), c.view, y_npu.data(), 1);
+        const auto tn0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) npu_exec.linear_q4k(x.data(), c.view, y_npu.data(), 1);
+        const auto tn1 = std::chrono::steady_clock::now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count() / kIters;
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / kIters;
+        const double mb = static_cast<double>(c.view.p_blocks * c.view.q_blocks * raon::kQ4kBlockBytes) / (1024.0 * 1024.0);
+        const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), y_cpu.size());
+        std::cout << "  [NPU DECODE GEMV] " << c.name << " (" << c.view.rows << "x" << c.view.cols
+                  << ", " << mb << " MB) cos=" << cos
+                  << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+        if (cos < 0.999) {
+            std::cerr << "FAIL: NPU DECODE GEMV cosine < 0.999 on " << c.name << "\n";
+            return false;
+        }
+    }
+
+    // Fused Chained MLP (mode=1 + mode=0 single dispatch)
+    const auto mlp_gu = q4nx.get_q4k("model.layers.0.mlp.gate_up_proj.weight");
+    const auto mlp_dn = q4nx.get_q4k("model.layers.0.mlp.down_proj.weight");
+    npu_exec.prepare_q4k_decode_mlp(mlp_gu, mlp_dn);
+    {
+        std::vector<raon::bf16_t> x(mlp_gu.cols);
+        for (auto& v : x) v = raon::f32_to_bf16_rne(dist(rng));
+        std::vector<raon::bf16_t> y_cpu(mlp_dn.rows);
+        std::vector<raon::bf16_t> y_npu(mlp_dn.rows);
+
+        for (int i = 0; i < kWarmup; ++i) cpu_exec.linear_q4k_decode_mlp(x.data(), mlp_gu, mlp_dn, y_cpu.data());
+        const auto tc0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) cpu_exec.linear_q4k_decode_mlp(x.data(), mlp_gu, mlp_dn, y_cpu.data());
+        const auto tc1 = std::chrono::steady_clock::now();
+
+        for (int i = 0; i < kWarmup; ++i) npu_exec.linear_q4k_decode_mlp(x.data(), mlp_gu, mlp_dn, y_npu.data());
+        const auto tn0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) npu_exec.linear_q4k_decode_mlp(x.data(), mlp_gu, mlp_dn, y_npu.data());
+        const auto tn1 = std::chrono::steady_clock::now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count() / kIters;
+        const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count() / kIters;
+        const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), y_cpu.size());
+        std::cout << "  [NPU FUSED DECODE MLP] layer0 (1536->6144->1536, 1 disp) cos=" << cos
+                  << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+        if (cos < 0.995) {
+            std::cerr << "FAIL: NPU FUSED DECODE MLP cosine < 0.995\n";
+            return false;
+        }
+    }
+
+    // Unified Q8_NPU lm_head (mode=2, 2-slot)
+    if (q4nx.has("lm_head.weight")) {
+        const raon::Q8NpuView w = q4nx.get_q8_npu("lm_head.weight");
+        npu_exec.prepare_q8_npu_weight(w);
+        std::vector<raon::bf16_t> x(w.cols);
+        std::vector<raon::bf16_t> y_cpu(w.rows);
+        std::vector<raon::bf16_t> y_npu(w.rows);
+
+        for (int trial = 0; trial < 4; ++trial) {
+            double sq = 0.0;
+            std::vector<float> xf(w.cols);
+            for (size_t i = 0; i < w.cols; ++i) {
+                xf[i] = dist(rng);
+                sq += static_cast<double>(xf[i]) * xf[i];
+            }
+            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / w.cols) + 1e-6f);
+            for (size_t i = 0; i < w.cols; ++i) {
+                x[i] = raon::f32_to_bf16_rne(xf[i] * inv_rms);
+            }
+
+            const auto tc0 = std::chrono::steady_clock::now();
+            cpu_exec.linear_q8_npu(x.data(), w, y_cpu.data(), 1);
+            const auto tc1 = std::chrono::steady_clock::now();
+
+            if (trial == 0) npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+            const auto tn0 = std::chrono::steady_clock::now();
+            npu_exec.linear_q8_npu(x.data(), w, y_npu.data(), 1);
+            const auto tn1 = std::chrono::steady_clock::now();
+
+            const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+            const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), w.rows);
+            const size_t arg_cpu = argmax_bf16(y_cpu.data(), w.rows);
+            const size_t arg_npu = argmax_bf16(y_npu.data(), w.rows);
+            std::cout << "  [NPU DECODE LM_HEAD trial=" << trial << "] cos=" << cos
+                      << " argmax=" << arg_npu << " (cpu=" << arg_cpu << ")"
+                      << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+            if (cos < 0.999 || arg_cpu != arg_npu) {
+                std::cerr << "FAIL: Unified NPU lm_head parity/argmax mismatch\n";
+                return false;
+            }
+        }
+    }
+
+    std::cout << "[PASS] Direct NPU vs CPU unified decode GEMV + MLP + lm_head unit parity\n";
+    return true;
+}
 #endif
 
 }  // namespace
@@ -237,7 +389,7 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     if (argc < 4) {
         std::cerr << "Usage: raon_core_test <q4nx_model_dir> <oracle_summary_json> <out_dir>"
-                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--bench]\n";
+                     " [--npu <mm.xclbin_path>] [--lm-head <lm_head.xclbin_path>] [--decode-gemv <decode_gemv.xclbin_path>] [--bench]\n";
         return 1;
     }
 
@@ -246,6 +398,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path out_dir = argv[3];
     std::string mm_xclbin_path;
     std::string lm_head_xclbin_path;
+    std::string decode_gemv_xclbin_path;
     bool run_bench = false;
 
     for (int i = 4; i < argc; ++i) {
@@ -254,6 +407,8 @@ int main(int argc, char** argv) {
             mm_xclbin_path = argv[++i];
         } else if (arg == "--lm-head" && i + 1 < argc) {
             lm_head_xclbin_path = argv[++i];
+        } else if (arg == "--decode-gemv" && i + 1 < argc) {
+            decode_gemv_xclbin_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
         }
@@ -282,6 +437,12 @@ int main(int argc, char** argv) {
                 return 11;
             }
         }
+        if (!decode_gemv_xclbin_path.empty()) {
+            std::cout << "Running direct NPU vs CPU unified decode GEMV + MLP + lm_head tests...\n";
+            if (!run_decode_gemv_unit_tests(model_dir, mm_xclbin_path, decode_gemv_xclbin_path)) {
+                return 12;
+            }
+        }
     }
 #endif
 
@@ -293,6 +454,7 @@ int main(int argc, char** argv) {
         raon::XrtExecutorConfig xcfg;
         xcfg.mm_xclbin_path = mm_xclbin_path;
         xcfg.lm_head_xclbin_path = lm_head_xclbin_path;
+        xcfg.decode_gemv_xclbin_path = decode_gemv_xclbin_path;
         xcfg.npu_min_tokens = 16;
         model.set_linear_executor(
             std::make_unique<raon::XrtNpuLinearExecutor>(model.thread_pool(), xcfg));
@@ -302,8 +464,10 @@ int main(int argc, char** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
     const bool npu_active = model.linear_executor()->is_npu_active();
     const bool lm_head_npu_active = model.linear_executor()->is_lm_head_npu_active();
+    const bool decode_gemv_npu_active = model.linear_executor()->is_decode_gemv_npu_active();
     std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
-              << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false") << ")\n";
+              << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false")
+              << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false") << ")\n";
 
     // 1. Prefill full prompt & trace last-token layers
     std::unordered_map<std::string, std::vector<float>> traced;
@@ -381,7 +545,19 @@ int main(int argc, char** argv) {
     model.restore();
     const raon::bf16_t* second_run_logits = model.forward(top1_pre);
     if (std::memcmp(first_run_logits.data(), second_run_logits, V * sizeof(raon::bf16_t)) != 0) {
-        std::cerr << "FAIL: restore() did not produce bit-identical logits\n";
+        size_t ndiff = 0;
+        float max_d = 0.0f;
+        for (size_t i = 0; i < V; ++i) {
+            if (first_run_logits[i] != second_run_logits[i]) {
+                ++ndiff;
+                const float d = std::abs(raon::bf16_to_f32(first_run_logits[i]) - raon::bf16_to_f32(second_run_logits[i]));
+                if (d > max_d) max_d = d;
+            }
+        }
+        std::cerr << "FAIL: restore() did not produce bit-identical logits (ndiff=" << ndiff
+                  << "/" << V << ", max_diff=" << max_d
+                  << ", argmax1=" << argmax_bf16(first_run_logits.data(), V)
+                  << ", argmax2=" << argmax_bf16(second_run_logits, V) << ")\n";
         return 5;
     }
     std::cout << "[PASS] checkpoint()/restore() bit-exactness verified\n";
@@ -613,6 +789,7 @@ int main(int argc, char** argv) {
     nlohmann::json out_meta = {
         {"npu_active", npu_active},
         {"lm_head_npu_active", lm_head_npu_active},
+        {"decode_gemv_npu_active", decode_gemv_npu_active},
         {"npu_prefill_dispatches", disp_prefill},
         {"top1_id", top1_pre},
         {"prefill_ms", pre_ms},

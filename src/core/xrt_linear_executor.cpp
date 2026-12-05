@@ -340,6 +340,202 @@ void build_lm_head_q8_seq(npu_sequence* seq, uint32_t din, uint32_t dout_pad) {
     seq->cmds2seq();
 }
 
+constexpr size_t kDecodeGemvMaxK = 6144;
+constexpr uint32_t kDecodeGemvHeaderBf16 = 32;
+constexpr uint32_t kDecodeGemvSlotBf16 = kDecodeGemvHeaderBf16 + static_cast<uint32_t>(kDecodeGemvMaxK);
+constexpr uint32_t kDecodeGemvBf16PerWBlock = static_cast<uint32_t>(kQ4kBlockBytes / 2);
+
+void write_decode_header(bf16_t* slot, uint32_t k_blocks, uint32_t rounds, uint32_t mode) noexcept {
+    auto* hdr = reinterpret_cast<uint32_t*>(slot);
+    hdr[0] = k_blocks;
+    hdr[1] = rounds;
+    hdr[2] = mode;
+    hdr[3] = 0;
+}
+
+void reorder_q4k_decode_plain(uint8_t* dst, const Q4KView& w, size_t dout_pad) noexcept {
+    const size_t p_valid = w.p_blocks;
+    const size_t p_pad = dout_pad / kQ4nxRows;
+    const size_t q = w.q_blocks;
+    const auto* src = reinterpret_cast<const uint8_t*>(w.data);
+    size_t offset = 0;
+
+    for (size_t r = 0; r < p_pad; r += 4) {
+        for (size_t half = 0; half < 2; ++half) {
+            for (size_t c = 0; c < q; ++c) {
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = r + half * 2 + i;
+                    if (row < p_valid) {
+                        std::memcpy(dst + offset, src + (row * q + c) * kQ4kBlockBytes, kQ4kBlockBytes);
+                    } else {
+                        std::memset(dst + offset, 0, kQ4kBlockBytes);
+                    }
+                    offset += kQ4kBlockBytes;
+                }
+            }
+        }
+    }
+}
+
+void reorder_q4k_decode_swiglu(uint8_t* dst, const Q4KView& w) noexcept {
+    const size_t half_p = w.p_blocks / 2;
+    const size_t q = w.q_blocks;
+    const auto* src = reinterpret_cast<const uint8_t*>(w.data);
+    size_t offset = 0;
+
+    for (size_t r = 0; r < half_p; r += 4) {
+        for (size_t half = 0; half < 2; ++half) {
+            // Gate blocks across K
+            for (size_t c = 0; c < q; ++c) {
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = r + half * 2 + i;
+                    std::memcpy(dst + offset, src + (row * q + c) * kQ4kBlockBytes, kQ4kBlockBytes);
+                    offset += kQ4kBlockBytes;
+                }
+            }
+            // Matching Up blocks across K
+            for (size_t c = 0; c < q; ++c) {
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = half_p + r + half * 2 + i;
+                    std::memcpy(dst + offset, src + (row * q + c) * kQ4kBlockBytes, kQ4kBlockBytes);
+                    offset += kQ4kBlockBytes;
+                }
+            }
+        }
+    }
+}
+
+void reorder_q8_npu_decode_2slot(uint8_t* dst, const Q8NpuView& w, size_t dout_pad) noexcept {
+    const size_t p_valid = w.p_blocks;
+    const size_t p_pad = dout_pad / kQ4nxRows;
+    const size_t q = w.q_blocks;
+    const auto* src = reinterpret_cast<const uint8_t*>(w.data);
+    size_t offset = 0;
+
+    for (size_t r = 0; r < p_pad; r += 4) {
+        for (size_t half = 0; half < 2; ++half) {
+            for (size_t c = 0; c < q; ++c) {
+                // Slot A: 512 B scales + 4096 B qs_lo + 128 B zero = 4736 B
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = r + half * 2 + i;
+                    if (row < p_valid) {
+                        const uint8_t* blk = src + (row * q + c) * kQ8NpuBlockBytes;
+                        std::memcpy(dst + offset, blk, 4608);
+                        std::memset(dst + offset + 4608, 0, kQ4kBlockBytes - 4608);
+                    } else {
+                        std::memset(dst + offset, 0, kQ4kBlockBytes);
+                    }
+                    offset += kQ4kBlockBytes;
+                }
+                // Slot B: 4096 B qs_hi + 640 B zero = 4736 B
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t row = r + half * 2 + i;
+                    if (row < p_valid) {
+                        const uint8_t* blk = src + (row * q + c) * kQ8NpuBlockBytes;
+                        std::memcpy(dst + offset, blk + 4608, 4096);
+                        std::memset(dst + offset + 4096, 0, kQ4kBlockBytes - 4096);
+                    } else {
+                        std::memset(dst + offset, 0, kQ4kBlockBytes);
+                    }
+                    offset += kQ4kBlockBytes;
+                }
+            }
+        }
+    }
+}
+
+void append_decode_gemv_seq(
+    npu_sequence* seq,
+    uint32_t w_per_stream_bf16,
+    uint32_t rounds,
+    npu_bd_id x_bd,
+    uint32_t x_offset_bf16,
+    int y_arg_id,
+    uint32_t y_base_bf16,
+    uint32_t w_base_bf16) {
+    static constexpr npu_tiles kIT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    constexpr int kXPktId = 0;
+    constexpr int kWPktId = 1;
+
+    const uint32_t w_per_col = 2 * w_per_stream_bf16;
+    const uint32_t w_per_round = kColumns * w_per_col;
+
+    seq->npu_dma_memcpy_nd(
+        sizeof(uint16_t), 2, MM2S, kIT[0], x_bd, it_channel_0,
+        {0, 0, 0, x_offset_bf16}, {1, 1, 1, kDecodeGemvSlotBf16}, {0, 0, 0, 1},
+        kXPktId, 0, false, aggressive_cache);
+
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const int bd_offset = static_cast<int>((r % 4) * 3);
+        const npu_bd_id y_bd = static_cast<npu_bd_id>(bd_1 + bd_offset);
+        const npu_bd_id wa_bd = static_cast<npu_bd_id>(bd_2 + bd_offset);
+        const npu_bd_id wb_bd = static_cast<npu_bd_id>(bd_3 + bd_offset);
+
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            const uint32_t y_offset = y_base_bf16 + r * kLmHeadMPerRound + col * kLmHeadMPerCol;
+            const uint32_t w_offset = w_base_bf16 + r * w_per_round + col * w_per_col;
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), y_arg_id, S2MM, kIT[col], y_bd, it_channel_0,
+                {0, 0, 0, y_offset}, {1, 1, 1, kLmHeadMPerCol}, {0, 0, 0, 1},
+                -1, 0, true, aggressive_cache);
+
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], wa_bd, it_channel_1,
+                {0, 0, 0, w_offset}, {1, 1, 1, w_per_stream_bf16}, {0, 0, 0, 1},
+                -1, 0, false, aggressive_cache);
+
+            const int wb_pkt = (col == 0) ? kWPktId : -1;
+            seq->npu_dma_memcpy_nd(
+                sizeof(uint16_t), 1, MM2S, kIT[col], wb_bd, it_channel_0,
+                {0, 0, 0, w_offset + w_per_stream_bf16}, {1, 1, 1, w_per_stream_bf16}, {0, 0, 0, 1},
+                wb_pkt, 0, false, aggressive_cache);
+        }
+
+        if (r > 2) {
+            for (uint32_t col = 0; col < kColumns; ++col) {
+                seq->npu_dma_wait(kIT[col], S2MM, it_channel_0);
+            }
+        }
+    }
+
+    const uint32_t drain = std::min<uint32_t>(rounds, 3);
+    for (uint32_t d = 0; d < drain; ++d) {
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            seq->npu_dma_wait(kIT[col], S2MM, it_channel_0);
+        }
+    }
+}
+
+void build_decode_gemv_seq(npu_sequence* seq, uint32_t w_per_stream_bf16, uint32_t rounds) {
+    seq->clear_cmds();
+    append_decode_gemv_seq(seq, w_per_stream_bf16, rounds, bd_0, 0, 0, 0, 0);
+    seq->cmds2seq();
+}
+
+void build_decode_fused_mlp_seq(
+    npu_sequence* seq, uint32_t din, uint32_t inter_dim, uint32_t out_pad) {
+    const uint32_t k1_blocks = din / static_cast<uint32_t>(kQ4nxCols);
+    const uint32_t rounds1 = inter_dim / kLmHeadMPerRound;
+    const uint32_t w1_per_stream = 4 * k1_blocks * kDecodeGemvBf16PerWBlock;
+    const uint32_t gate_up_bf16 = rounds1 * kColumns * 2 * w1_per_stream;
+
+    const uint32_t k2_blocks = inter_dim / static_cast<uint32_t>(kQ4nxCols);
+    const uint32_t rounds2 = out_pad / kLmHeadMPerRound;
+    const uint32_t w2_per_stream = 2 * k2_blocks * kDecodeGemvBf16PerWBlock;
+
+    seq->clear_cmds();
+    // Pass 1: gate_up fused SwiGLU (arg 2 slot 0 -> arg 2 slot 1 activation [6176..12319]).
+    append_decode_gemv_seq(
+        seq, w1_per_stream, rounds1, bd_0, 0,
+        2, kDecodeGemvSlotBf16 + kDecodeGemvHeaderBf16, 0);
+    // Pass 2: down projection (arg 2 slot 1 -> arg 0 decode_bo_y).
+    append_decode_gemv_seq(
+        seq, w2_per_stream, rounds2, bd_13, kDecodeGemvSlotBf16,
+        0, 0, gate_up_bf16);
+    seq->cmds2seq();
+}
+
 void interleave_q4k_weights_2rows(uint8_t* dst, const Q4KView& w, size_t dout_pad) noexcept {
     const size_t p_valid = w.p_blocks;
     const size_t p_pad = dout_pad / kQ4nxRows;
@@ -407,8 +603,11 @@ struct XrtNpuLinearExecutor::Impl {
     std::unique_ptr<npu_xclbin_manager> xclbin_mgr;
     npu_app_manager* mm_mgr = nullptr;
     npu_app_manager* lm_head_mgr = nullptr;
+    npu_app_manager* decode_gemv_mgr = nullptr;
     bool lm_head_enabled = false;
     bool lm_head_ready = false;
+    bool decode_gemv_enabled = false;
+    size_t decode_gemv_min_bytes = 3 * 1024 * 1024;
     uint32_t lm_head_din = 0;
     uint32_t lm_head_vocab_valid = 0;
     uint32_t lm_head_vocab_pad = 0;
@@ -449,8 +648,51 @@ struct XrtNpuLinearExecutor::Impl {
     buffer<uint8_t> lm_head_bo_w;
     xrt::run lm_head_run;
 
+    struct DecodeShapeKey {
+        uint32_t w_per_stream_bf16;
+        uint32_t rounds;
+        bool operator<(const DecodeShapeKey& o) const noexcept {
+            if (w_per_stream_bf16 != o.w_per_stream_bf16) {
+                return w_per_stream_bf16 < o.w_per_stream_bf16;
+            }
+            return rounds < o.rounds;
+        }
+    };
+
+    struct PreparedDecodeWeight {
+        uint32_t din = 0;
+        uint32_t dout_valid = 0;
+        uint32_t dout_pad = 0;
+        uint32_t k_blocks = 0;
+        uint32_t rounds = 0;
+        buffer<uint8_t> weight_bo;
+        xrt::run run;
+    };
+
+    struct PreparedDecodeMlp {
+        uint32_t din = 0;
+        uint32_t inter_dim = 0;
+        uint32_t out_valid = 0;
+        uint32_t out_pad = 0;
+        uint32_t k_in_blocks = 0;
+        uint32_t rounds1 = 0;
+        buffer<uint8_t> weight_bo;
+        npu_app app;
+        xrt::run run;
+    };
+
+    buffer<uint16_t> decode_bo_x;
+    buffer<uint16_t> decode_bo_y;
+    std::map<DecodeShapeKey, npu_app> decode_apps;
+    std::unordered_map<const int8_t*, PreparedDecodeWeight> decode_weights;
+    std::unordered_map<const int8_t*, PreparedDecodeMlp> decode_mlps;
+    buffer<uint8_t> lm_head_2slot_bo_w;
+    xrt::run lm_head_2slot_run;
+
     Impl(FixedThreadPool& pool, const XrtExecutorConfig& cfg)
-        : cpu_fallback(pool), npu_min_tokens(cfg.npu_min_tokens) {
+        : cpu_fallback(pool),
+          npu_min_tokens(cfg.npu_min_tokens),
+          decode_gemv_min_bytes(cfg.decode_gemv_min_bytes) {
         if (const char* env_min = std::getenv("RAON_NPU_MIN_M")) {
             char* end = nullptr;
             const unsigned long parsed = std::strtoul(env_min, &end, 10);
@@ -461,6 +703,13 @@ struct XrtNpuLinearExecutor::Impl {
                     return;
                 }
                 npu_min_tokens = static_cast<size_t>(parsed);
+            }
+        }
+        if (const char* env_dmb = std::getenv("RAON_DECODE_NPU_MIN_MB")) {
+            char* end = nullptr;
+            const double parsed_mb = std::strtod(env_dmb, &end);
+            if (end != env_dmb && parsed_mb >= 0.0) {
+                decode_gemv_min_bytes = static_cast<size_t>(parsed_mb * 1024.0 * 1024.0);
             }
         }
 
@@ -488,7 +737,17 @@ struct XrtNpuLinearExecutor::Impl {
         shared_bo_x.sync_to_device();
         shared_bo_y.sync_to_device();
 
-        if (!cfg.lm_head_xclbin_path.empty()) {
+        if (!cfg.decode_gemv_xclbin_path.empty()) {
+            decode_gemv_mgr = xclbin_mgr->register_xclbin(cfg.decode_gemv_xclbin_path);
+            decode_bo_x = decode_gemv_mgr->create_bo_buffer<uint16_t>(2 * kDecodeGemvSlotBf16);
+            decode_bo_y = decode_gemv_mgr->create_bo_buffer<uint16_t>(kLmHeadVocabPadded);
+            decode_bo_x.memset(0);
+            decode_bo_y.memset(0);
+            decode_bo_x.sync_to_device();
+            decode_bo_y.sync_to_device();
+            decode_gemv_enabled = true;
+            lm_head_enabled = true;
+        } else if (!cfg.lm_head_xclbin_path.empty()) {
             lm_head_mgr = xclbin_mgr->register_xclbin(cfg.lm_head_xclbin_path);
             lm_head_bo_x = lm_head_mgr->create_bo_buffer<uint16_t>(kLmHeadDin);
             lm_head_bo_y = lm_head_mgr->create_bo_buffer<uint16_t>(kLmHeadVocabPadded);
@@ -567,6 +826,175 @@ struct XrtNpuLinearExecutor::Impl {
         return &inserted->second;
     }
 
+    npu_app& get_or_build_decode_app(uint32_t w_per_stream_bf16, uint32_t rounds) {
+        const DecodeShapeKey key{w_per_stream_bf16, rounds};
+        auto it = decode_apps.find(key);
+        if (it != decode_apps.end()) {
+            return it->second;
+        }
+        npu_app app = decode_gemv_mgr->create_app();
+        build_decode_gemv_seq(app.seq(), w_per_stream_bf16, rounds);
+        auto [inserted, _] = decode_apps.emplace(key, std::move(app));
+        return inserted->second;
+    }
+
+    PreparedDecodeWeight* prepare_decode_gemv_locked(const Q4KView& w, bool force = false) {
+        if (!decode_gemv_enabled || !w.data || w.rows == 0 || w.cols == 0) {
+            return nullptr;
+        }
+        if ((w.cols % kQ4nxCols) != 0 || w.cols > kDecodeGemvMaxK ||
+            (w.rows % kQ4nxRows) != 0) {
+            return nullptr;
+        }
+        if (!force && q4k_bytes(w.rows, w.cols) < decode_gemv_min_bytes) {
+            return nullptr;
+        }
+        auto existing = decode_weights.find(w.data);
+        if (existing != decode_weights.end()) {
+            return &existing->second;
+        }
+
+        const uint32_t din = static_cast<uint32_t>(w.cols);
+        const uint32_t k_blocks = din / static_cast<uint32_t>(kQ4nxCols);
+        const uint32_t dout_pad = static_cast<uint32_t>(round_up(w.rows, kLmHeadMPerRound));
+        const uint32_t rounds = dout_pad / kLmHeadMPerRound;
+        const uint32_t w_per_stream = 2 * k_blocks * kDecodeGemvBf16PerWBlock;
+        const size_t bo_bytes = (dout_pad / kQ4nxRows) * w.q_blocks * kQ4kBlockBytes;
+
+        PreparedDecodeWeight dw;
+        dw.din = din;
+        dw.dout_valid = static_cast<uint32_t>(w.rows);
+        dw.dout_pad = dout_pad;
+        dw.k_blocks = k_blocks;
+        dw.rounds = rounds;
+        dw.weight_bo = decode_gemv_mgr->create_bo_buffer<uint8_t>(bo_bytes);
+        reorder_q4k_decode_plain(dw.weight_bo.data(), w, dout_pad);
+        dw.weight_bo.sync_to_device();
+
+        npu_app& app = get_or_build_decode_app(w_per_stream, rounds);
+        dw.run = app.create_run(decode_bo_y, dw.weight_bo, decode_bo_x);
+
+        auto [inserted, _] = decode_weights.emplace(w.data, std::move(dw));
+        return &inserted->second;
+    }
+
+    PreparedDecodeMlp* prepare_decode_mlp_locked(const Q4KView& gate_up, const Q4KView& down) {
+        if (!decode_gemv_enabled || !gate_up.data || !down.data) {
+            return nullptr;
+        }
+        const size_t inter_dim = gate_up.rows / 2;
+        if (gate_up.cols > kDecodeGemvMaxK || (gate_up.cols % kQ4nxCols) != 0 ||
+            inter_dim == 0 || (inter_dim % kLmHeadMPerRound) != 0 ||
+            inter_dim > kDecodeGemvMaxK || down.cols != inter_dim ||
+            (down.rows % kQ4nxRows) != 0) {
+            return nullptr;
+        }
+        auto existing = decode_mlps.find(gate_up.data);
+        if (existing != decode_mlps.end()) {
+            return &existing->second;
+        }
+
+        const uint32_t din = static_cast<uint32_t>(gate_up.cols);
+        const uint32_t inter = static_cast<uint32_t>(inter_dim);
+        const uint32_t out_valid = static_cast<uint32_t>(down.rows);
+        const uint32_t out_pad = static_cast<uint32_t>(round_up(out_valid, kLmHeadMPerRound));
+        const size_t gu_bytes = q4k_bytes(gate_up.rows, din);
+        const size_t down_bytes = q4k_bytes(out_pad, inter);
+
+        PreparedDecodeMlp pm;
+        pm.din = din;
+        pm.inter_dim = inter;
+        pm.out_valid = out_valid;
+        pm.out_pad = out_pad;
+        pm.k_in_blocks = din / static_cast<uint32_t>(kQ4nxCols);
+        pm.rounds1 = inter / kLmHeadMPerRound;
+        pm.weight_bo = decode_gemv_mgr->create_bo_buffer<uint8_t>(gu_bytes + down_bytes);
+        reorder_q4k_decode_swiglu(pm.weight_bo.data(), gate_up);
+        reorder_q4k_decode_plain(pm.weight_bo.data() + gu_bytes, down, out_pad);
+        pm.weight_bo.sync_to_device();
+
+        pm.app = decode_gemv_mgr->create_app();
+        build_decode_fused_mlp_seq(pm.app.seq(), din, inter, out_pad);
+        pm.run = pm.app.create_run(decode_bo_y, pm.weight_bo, decode_bo_x);
+
+        auto [inserted, _] = decode_mlps.emplace(gate_up.data, std::move(pm));
+        return &inserted->second;
+    }
+
+    void execute_decode_gemv_locked(PreparedDecodeWeight& dw, const bf16_t* x, bf16_t* y) {
+        using clock = std::chrono::steady_clock;
+        timed_npu_calls += 1;
+
+        const auto t0 = clock::now();
+        auto* slot = reinterpret_cast<bf16_t*>(decode_bo_x.data());
+        write_decode_header(slot, dw.k_blocks, dw.rounds, 0);
+        std::memcpy(slot + kDecodeGemvHeaderBf16, x, static_cast<size_t>(dw.din) * sizeof(bf16_t));
+        const size_t x_sync_bytes = std::min<size_t>(
+            decode_bo_x.bo().size(),
+            round_up((kDecodeGemvHeaderBf16 + static_cast<size_t>(dw.din)) * sizeof(bf16_t), 4096));
+        decode_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+        const auto t1 = clock::now();
+
+        dw.run.start();
+        flm::npu::wait_for_completion(dw.run, "raon_decode_gemv");
+        dispatch_count.fetch_add(1, std::memory_order_relaxed);
+        timed_dispatches += 1;
+        const auto t2 = clock::now();
+
+        const size_t y_sync_bytes = std::min<size_t>(
+            decode_bo_y.bo().size(),
+            round_up(static_cast<size_t>(dw.dout_valid) * sizeof(bf16_t), 4096));
+        decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+        const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
+        std::memcpy(y, bo_y, static_cast<size_t>(dw.dout_valid) * sizeof(bf16_t));
+        const auto t3 = clock::now();
+
+        h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    }
+
+    void execute_decode_mlp_locked(PreparedDecodeMlp& pm, const bf16_t* x, bf16_t* y) {
+        using clock = std::chrono::steady_clock;
+        timed_npu_calls += 1;
+
+        const auto t0 = clock::now();
+        auto* slot0 = reinterpret_cast<bf16_t*>(decode_bo_x.data());
+        auto* slot1 = slot0 + kDecodeGemvSlotBf16;
+        write_decode_header(slot0, pm.k_in_blocks, pm.rounds1, 1);
+        std::memcpy(slot0 + kDecodeGemvHeaderBf16, x, static_cast<size_t>(pm.din) * sizeof(bf16_t));
+        // Slot 1 carries the Pass 2 down-projection header; Pass 1 writes activations after it.
+        write_decode_header(
+            slot1,
+            pm.inter_dim / static_cast<uint32_t>(kQ4nxCols),
+            pm.out_pad / kLmHeadMPerRound,
+            0);
+        // Slot 0 header+x fits inside 4 KB for din=1536, while slot1 header sits at 12320 B.
+        const size_t x_sync_bytes = std::min<size_t>(
+            decode_bo_x.bo().size(),
+            round_up((kDecodeGemvSlotBf16 + kDecodeGemvHeaderBf16) * sizeof(bf16_t), 4096));
+        decode_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+        const auto t1 = clock::now();
+
+        pm.run.start();
+        flm::npu::wait_for_completion(pm.run, "raon_decode_mlp");
+        dispatch_count.fetch_add(1, std::memory_order_relaxed);
+        timed_dispatches += 1;
+        const auto t2 = clock::now();
+
+        const size_t y_sync_bytes = std::min<size_t>(
+            decode_bo_y.bo().size(),
+            round_up(static_cast<size_t>(pm.out_valid) * sizeof(bf16_t), 4096));
+        decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+        const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
+        std::memcpy(y, bo_y, static_cast<size_t>(pm.out_valid) * sizeof(bf16_t));
+        const auto t3 = clock::now();
+
+        h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    }
+
     bool prepare_lm_head_locked(const Q8NpuView& w) {
         if (!lm_head_enabled || !w.data || w.cols != kLmHeadDin || w.rows == 0 ||
             (w.rows % kQ4nxRows) != 0) {
@@ -582,14 +1010,27 @@ struct XrtNpuLinearExecutor::Impl {
         }
 
         const size_t p_pad = vocab_pad / kQ4nxRows;
-        const size_t bo_bytes = p_pad * w.q_blocks * kQ8NpuBlockBytes;
-        lm_head_bo_w = lm_head_mgr->create_bo_buffer<uint8_t>(bo_bytes);
-        reorder_q8_npu_lm_head(lm_head_bo_w.data(), w, vocab_pad);
-        lm_head_bo_w.sync_to_device();
+        if (decode_gemv_enabled) {
+            const uint32_t k_blocks = static_cast<uint32_t>(w.q_blocks);
+            const uint32_t rounds = vocab_pad / kLmHeadMPerRound;
+            const uint32_t w_per_stream = 4 * k_blocks * kDecodeGemvBf16PerWBlock;
+            const size_t bo_bytes = p_pad * w.q_blocks * 2 * kQ4kBlockBytes;
+            lm_head_2slot_bo_w = decode_gemv_mgr->create_bo_buffer<uint8_t>(bo_bytes);
+            reorder_q8_npu_decode_2slot(lm_head_2slot_bo_w.data(), w, vocab_pad);
+            lm_head_2slot_bo_w.sync_to_device();
 
-        lm_head_app = lm_head_mgr->create_app();
-        build_lm_head_q8_seq(lm_head_app.seq(), static_cast<uint32_t>(w.cols), vocab_pad);
-        lm_head_run = lm_head_app.create_run(lm_head_bo_y, lm_head_bo_w, lm_head_bo_x);
+            npu_app& app = get_or_build_decode_app(w_per_stream, rounds);
+            lm_head_2slot_run = app.create_run(decode_bo_y, lm_head_2slot_bo_w, decode_bo_x);
+        } else {
+            const size_t bo_bytes = p_pad * w.q_blocks * kQ8NpuBlockBytes;
+            lm_head_bo_w = lm_head_mgr->create_bo_buffer<uint8_t>(bo_bytes);
+            reorder_q8_npu_lm_head(lm_head_bo_w.data(), w, vocab_pad);
+            lm_head_bo_w.sync_to_device();
+
+            lm_head_app = lm_head_mgr->create_app();
+            build_lm_head_q8_seq(lm_head_app.seq(), static_cast<uint32_t>(w.cols), vocab_pad);
+            lm_head_run = lm_head_app.create_run(lm_head_bo_y, lm_head_bo_w, lm_head_bo_x);
+        }
 
         lm_head_din = static_cast<uint32_t>(w.cols);
         lm_head_vocab_valid = static_cast<uint32_t>(w.rows);
@@ -602,6 +1043,39 @@ struct XrtNpuLinearExecutor::Impl {
     void execute_lm_head_decode(const bf16_t* x, bf16_t* y) {
         using clock = std::chrono::steady_clock;
         timed_npu_calls += 1;
+
+        if (decode_gemv_enabled) {
+            const auto t0 = clock::now();
+            auto* slot = reinterpret_cast<bf16_t*>(decode_bo_x.data());
+            const uint32_t k_blocks = lm_head_din / static_cast<uint32_t>(kQ4nxCols);
+            const uint32_t rounds = lm_head_vocab_pad / kLmHeadMPerRound;
+            write_decode_header(slot, k_blocks, rounds, 2);
+            std::memcpy(slot + kDecodeGemvHeaderBf16, x, static_cast<size_t>(lm_head_din) * sizeof(bf16_t));
+            const size_t x_sync_bytes = std::min<size_t>(
+                decode_bo_x.bo().size(),
+                round_up((kDecodeGemvHeaderBf16 + static_cast<size_t>(lm_head_din)) * sizeof(bf16_t), 4096));
+            decode_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+            const auto t1 = clock::now();
+
+            lm_head_2slot_run.start();
+            flm::npu::wait_for_completion(lm_head_2slot_run, "raon_decode_gemv_lm_head");
+            dispatch_count.fetch_add(1, std::memory_order_relaxed);
+            timed_dispatches += 1;
+            const auto t2 = clock::now();
+
+            const size_t y_sync_bytes = std::min<size_t>(
+                decode_bo_y.bo().size(),
+                round_up(static_cast<size_t>(lm_head_vocab_valid) * sizeof(bf16_t), 4096));
+            decode_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+            const auto* bo_y = reinterpret_cast<const bf16_t*>(decode_bo_y.data());
+            std::memcpy(y, bo_y, static_cast<size_t>(lm_head_vocab_valid) * sizeof(bf16_t));
+            const auto t3 = clock::now();
+
+            h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+            return;
+        }
 
         const auto t0 = clock::now();
         auto* bo_x = reinterpret_cast<bf16_t*>(lm_head_bo_x.data());
@@ -696,6 +1170,7 @@ XrtNpuLinearExecutor::~XrtNpuLinearExecutor() = default;
 void XrtNpuLinearExecutor::prepare_q4k_weight(const Q4KView& w) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->prepare_locked(w, false);
+    impl_->prepare_decode_gemv_locked(w, false);
 }
 
 void XrtNpuLinearExecutor::prepare_q4k_swiglu_weight(const Q4KView& w) {
@@ -703,6 +1178,11 @@ void XrtNpuLinearExecutor::prepare_q4k_swiglu_weight(const Q4KView& w) {
     if (!impl_->prepare_locked(w, true)) {
         impl_->prepare_locked(w, false);
     }
+}
+
+void XrtNpuLinearExecutor::prepare_q4k_decode_mlp(const Q4KView& gate_up, const Q4KView& down) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->prepare_decode_mlp_locked(gate_up, down);
 }
 
 void XrtNpuLinearExecutor::prepare_q8_npu_weight(const Q8NpuView& w) {
@@ -718,8 +1198,16 @@ bool XrtNpuLinearExecutor::supports_fused_swiglu() const noexcept {
     return impl_->enabled && impl_->has_rtm_glu;
 }
 
+bool XrtNpuLinearExecutor::supports_fused_decode_mlp() const noexcept {
+    return impl_->enabled && impl_->decode_gemv_enabled;
+}
+
 bool XrtNpuLinearExecutor::is_lm_head_npu_active() const noexcept {
     return impl_->enabled && impl_->lm_head_enabled;
+}
+
+bool XrtNpuLinearExecutor::is_decode_gemv_npu_active() const noexcept {
+    return impl_->enabled && impl_->decode_gemv_enabled;
 }
 
 uint64_t XrtNpuLinearExecutor::npu_dispatch_count() const noexcept {
@@ -752,6 +1240,14 @@ void XrtNpuLinearExecutor::linear_q4k(
     const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) {
     if (m_tokens == 0) return;
 
+    if (m_tokens == 1 && impl_->enabled && impl_->decode_gemv_enabled) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (Impl::PreparedDecodeWeight* dw = impl_->prepare_decode_gemv_locked(w, false)) {
+            impl_->execute_decode_gemv_locked(*dw, x, y);
+            return;
+        }
+    }
+
     if (!impl_->enabled || m_tokens < impl_->npu_min_tokens ||
         (w.cols % kDesiredK) != 0 || w.cols > kMaxDin) {
         impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
@@ -767,6 +1263,19 @@ void XrtNpuLinearExecutor::linear_q4k(
         return;
     }
     impl_->execute_prepared(*pw, x, y, m_tokens);
+}
+
+void XrtNpuLinearExecutor::linear_q4k_decode_mlp(
+    const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) {
+    if (impl_->enabled && impl_->decode_gemv_enabled) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (Impl::PreparedDecodeMlp* pm = impl_->prepare_decode_mlp_locked(gate_up, down)) {
+            impl_->execute_decode_mlp_locked(*pm, x, y);
+            return;
+        }
+    }
+    impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    impl_->cpu_fallback.linear_q4k_decode_mlp(x, gate_up, down, y);
 }
 
 void XrtNpuLinearExecutor::linear_q4k_swiglu(
