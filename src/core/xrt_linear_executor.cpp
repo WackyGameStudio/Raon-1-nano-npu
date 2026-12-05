@@ -36,6 +36,29 @@ constexpr uint32_t kEvenRowActAddr = 54848;
 constexpr uint32_t kOddRowKDivKAddr = 61696;
 constexpr uint32_t kOddRowActAddr = 61760;
 
+// Memtile (row 1) register map from dequant_mm_bfp16_rtm2_glu_512x512x512/host/seq_gen.hpp
+constexpr uint32_t kMtBdBase = 0xA0000;
+constexpr uint32_t kMtBdStride = 0x20;
+constexpr uint32_t kMtLockBase = 0xC0000;
+constexpr uint32_t kMtLockStride = 0x10;
+struct MtChannel { uint32_t ctrl; uint32_t start_bd; };
+constexpr MtChannel kMtXCh[] = {{0xA0600, 0}, {0xA0630, 2}};
+constexpr MtChannel kMtYCh[] = {{0xA0608, 24}, {0xA0610, 6}, {0xA0618, 26}, {0xA0620, 8}, {0xA0638, 28}};
+constexpr uint32_t kMtXS2mm[] = {0, 1};
+constexpr uint32_t kMtXMm2s[] = {2, 3, 4, 5};
+constexpr uint32_t kMtYS2mm[] = {6, 7, 8, 9, 24, 25, 26, 27};
+constexpr uint32_t kMtYMm2s[] = {28, 29};
+constexpr uint32_t kMtXLocks[] = {0, 1, 2, 3, 4};
+constexpr uint32_t kMtYLocks[] = {5, 6, 7, 8};
+constexpr uint32_t kMtLockInit[] = {2, 0, 0, 0, 0};
+constexpr uint32_t kMtYLockInit[] = {4, 4, 0, 0};
+
+enum class RtmYMode : uint32_t { Plain = 0, Glu = 1, Restore = 2 };
+constexpr uint32_t kMtYS2mmD2Plain = (8u << 17) | 3u;
+constexpr uint32_t kMtYS2mmD2Glu = (4u << 17) | 3u;
+constexpr uint32_t kMtYMm2sD0Plain = 32u << 17;
+constexpr uint32_t kMtYMm2sD0Glu = 16u << 17;
+
 inline size_t round_up(size_t v, size_t align) noexcept {
     return ((v + align - 1) / align) * align;
 }
@@ -44,12 +67,91 @@ inline size_t q4k_bytes(size_t rows, size_t cols) noexcept {
     return (rows / kQ4nxRows) * (cols / kQ4nxCols) * kQ4kBlockBytes;
 }
 
-void build_dequant_mm_512_seq(npu_sequence* seq, uint32_t din, uint32_t dout_pad) {
+inline uint32_t rtm_pick_core_m(size_t chunk_rows) noexcept {
+    uint32_t m = static_cast<uint32_t>(16 * ((chunk_rows + 63) / 64));
+    if (m < 16) m = 16;
+    if (m > kDesiredM) m = kDesiredM;
+    if (kChunkM - 4 * m < 128) {
+        m = kDesiredM;
+    }
+    return m;
+}
+
+void rtm_rearm(npu_sequence* seq, uint32_t m, RtmYMode ymode) {
+    auto bd_word = [](uint32_t bd, uint32_t word) noexcept {
+        return kMtBdBase + kMtBdStride * bd + 4 * word;
+    };
+    for (uint32_t col = 0; col < kColumns; ++col) {
+        const npu_tiles mt = get_tile(1, col);
+        const bool has_x = (col % 2) == 0;
+        if (has_x) {
+            for (const auto& c : kMtXCh) seq->rtp_write(mt, c.ctrl, 2);
+        }
+        for (const auto& c : kMtYCh) seq->rtp_write(mt, c.ctrl, 2);
+
+        if (has_x) {
+            for (uint32_t i = 0; i < 5; ++i) {
+                seq->rtp_write(mt, kMtLockBase + kMtLockStride * kMtXLocks[i], 63);
+                seq->rtp_write(mt, kMtLockBase + kMtLockStride * kMtXLocks[i], kMtLockInit[i]);
+            }
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            seq->rtp_write(mt, kMtLockBase + kMtLockStride * kMtYLocks[i], 63);
+            seq->rtp_write(mt, kMtLockBase + kMtLockStride * kMtYLocks[i], kMtYLockInit[i]);
+        }
+
+        if (has_x) {
+            for (uint32_t bd : kMtXS2mm) seq->rtp_write(mt, bd_word(bd, 0), static_cast<int>(m * 256));
+            for (uint32_t bd : kMtXMm2s) seq->rtp_write(mt, bd_word(bd, 0), static_cast<int>(m * 128));
+        }
+
+        const bool glu = (ymode == RtmYMode::Glu);
+        for (uint32_t bd : kMtYS2mm) {
+            seq->rtp_write(mt, bd_word(bd, 0), static_cast<int>(glu ? (m * 16) : (m * 32)));
+            if (ymode != RtmYMode::Plain) {
+                seq->rtp_write(mt, bd_word(bd, 4), static_cast<int>(glu ? kMtYS2mmD2Glu : kMtYS2mmD2Plain));
+            }
+        }
+        for (uint32_t bd : kMtYMm2s) {
+            seq->rtp_write(mt, bd_word(bd, 0), static_cast<int>(glu ? (m * 64) : (m * 128)));
+            if (ymode != RtmYMode::Plain) {
+                seq->rtp_write(mt, bd_word(bd, 2), static_cast<int>(glu ? kMtYMm2sD0Glu : kMtYMm2sD0Plain));
+            }
+            seq->rtp_write(mt, bd_word(bd, 4), static_cast<int>((m << 17) | 0x1Fu));
+        }
+
+        if (has_x) {
+            for (const auto& c : kMtXCh) {
+                seq->rtp_write(mt, c.ctrl, 0);
+                seq->rtp_write(mt, c.ctrl + 4, static_cast<int>(c.start_bd));
+            }
+        }
+        for (const auto& c : kMtYCh) {
+            seq->rtp_write(mt, c.ctrl, 0);
+            seq->rtp_write(mt, c.ctrl + 4, static_cast<int>(c.start_bd));
+        }
+    }
+}
+
+void rtm_set_core_rows(npu_sequence* seq, uint32_t m) {
+    for (uint32_t row = 2; row < 6; ++row) {
+        const uint32_t ctp = (row % 2 == 0) ? kEvenRowKDivKAddr : kOddRowKDivKAddr;
+        for (uint32_t col = 0; col < kColumns; ++col) {
+            seq->rtp_write(get_tile(row, col), ctp + 4, static_cast<int>(m / 16));
+        }
+    }
+}
+
+void build_dequant_mm_rtm_seq(
+    npu_sequence* seq, uint32_t din, uint32_t dout_pad, uint32_t m, bool glu, bool rtm_capable) {
     static constexpr npu_tiles kIT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 
     const uint32_t k_div_k = din / kDesiredK;
-    const uint32_t m_div_m = kChunkM / (kDesiredM * 4);  // 1
     const uint32_t n_div_n = dout_pad / kDesiredN / kColumns;
+    const int rtp_act = glu ? 3 : 0;
+    const uint32_t dy = glu ? (dout_pad / 2) : dout_pad;
+    const uint32_t pass_cols = glu ? (kDesiredN * kColumns / 2) : (kDesiredN * kColumns);
+    const uint32_t half_cols = pass_cols / 2;
 
     seq->clear_cmds();
 
@@ -57,100 +159,72 @@ void build_dequant_mm_512_seq(npu_sequence* seq, uint32_t din, uint32_t dout_pad
         for (uint32_t col = 0; col < kColumns; ++col) {
             const npu_tiles tile = get_tile(row, col);
             seq->rtp_write(tile, kEvenRowKDivKAddr, static_cast<int>(k_div_k));
-            seq->rtp_write(tile, kEvenRowActAddr, 0);
+            seq->rtp_write(tile, kEvenRowActAddr, rtp_act);
         }
     }
     for (uint32_t row = 3; row < 6; row += 2) {
         for (uint32_t col = 0; col < kColumns; ++col) {
             const npu_tiles tile = get_tile(row, col);
             seq->rtp_write(tile, kOddRowKDivKAddr, static_cast<int>(k_div_k));
-            seq->rtp_write(tile, kOddRowActAddr, 0);
+            seq->rtp_write(tile, kOddRowActAddr, rtp_act);
+        }
+    }
+    if (rtm_capable) {
+        rtm_set_core_rows(seq, m);
+        if (glu) {
+            rtm_rearm(seq, m, RtmYMode::Glu);
+        } else if (m != kDesiredM) {
+            rtm_rearm(seq, m, RtmYMode::Plain);
         }
     }
 
-    for (uint32_t i = 0; i < m_div_m; ++i) {
-        for (uint32_t j = 0; j < n_div_n; ++j) {
-            const uint32_t round = i * n_div_n + j;
-            const int bd_offset = static_cast<int>((round % 2) * 8);
-            const uint32_t y_offset = i * kDesiredM * 4 * dout_pad + j * kDesiredN * kColumns;
-            const uint32_t x_offset = i * kDesiredM * 4 * din;
-            const size_t w_offset = q4k_bytes(static_cast<size_t>(j) * kDesiredN * kColumns, din);
+    for (uint32_t j = 0; j < n_div_n; ++j) {
+        const int bd_offset = static_cast<int>((j % 2) * 8);
+        const uint32_t y_offset = j * pass_cols;
+        const size_t w_offset = q4k_bytes(static_cast<size_t>(j) * kDesiredN * kColumns, din);
 
-            const npu_bd_id y_bd_0 = static_cast<npu_bd_id>(0 + bd_offset);
-            const npu_bd_id y_bd_1 = static_cast<npu_bd_id>(3 + bd_offset);
-            const npu_bd_id x_bd = static_cast<npu_bd_id>(1 + bd_offset);
-            const npu_bd_id w_bd_0 = static_cast<npu_bd_id>(2 + bd_offset);
-            const npu_bd_id w_bd_1 = static_cast<npu_bd_id>(4 + bd_offset);
+        const npu_bd_id y_bd_0 = static_cast<npu_bd_id>(0 + bd_offset);
+        const npu_bd_id y_bd_1 = static_cast<npu_bd_id>(3 + bd_offset);
+        const npu_bd_id x_bd = static_cast<npu_bd_id>(1 + bd_offset);
+        const npu_bd_id w_bd_0 = static_cast<npu_bd_id>(2 + bd_offset);
+        const npu_bd_id w_bd_1 = static_cast<npu_bd_id>(4 + bd_offset);
 
-            const uint32_t slice_w_bytes = static_cast<uint32_t>(q4k_bytes(kDesiredN, din));
-            const uint32_t half_w_bytes = static_cast<uint32_t>(q4k_bytes(4 * kDesiredN, din));
+        const uint32_t slice_w_bytes = static_cast<uint32_t>(q4k_bytes(kDesiredN, din));
+        const uint32_t half_w_bytes = static_cast<uint32_t>(q4k_bytes(4 * kDesiredN, din));
 
-            for (uint32_t col = 0; col < 4; ++col) {
-                const uint32_t col_w_off = static_cast<uint32_t>(w_offset + q4k_bytes(col * kDesiredN, din));
-                seq->npu_dma_memcpy_nd(
-                    sizeof(char),
-                    2,  // Arg_W
-                    MM2S,
-                    kIT[col],
-                    w_bd_0,
-                    it_channel_1,
-                    {0, 0, 0, col_w_off},
-                    {1, 1, 1, slice_w_bytes},
-                    {0, 0, 0, 1},
-                    -1, 0, false, aggressive_cache);
-                seq->npu_dma_memcpy_nd(
-                    sizeof(char),
-                    2,  // Arg_W
-                    MM2S,
-                    kIT[col + 4],
-                    w_bd_1,
-                    it_channel_1,
-                    {0, 0, 0, col_w_off + half_w_bytes},
-                    {1, 1, 1, slice_w_bytes},
-                    {0, 0, 0, 1},
-                    -1, 0, false, aggressive_cache);
+        for (uint32_t col = 0; col < 4; ++col) {
+            const uint32_t col_w_off = static_cast<uint32_t>(w_offset + q4k_bytes(col * kDesiredN, din));
+            seq->npu_dma_memcpy_nd(
+                sizeof(char), 2, MM2S, kIT[col], w_bd_0, it_channel_1,
+                {0, 0, 0, col_w_off}, {1, 1, 1, slice_w_bytes}, {0, 0, 0, 1},
+                -1, 0, false, aggressive_cache);
+            seq->npu_dma_memcpy_nd(
+                sizeof(char), 2, MM2S, kIT[col + 4], w_bd_1, it_channel_1,
+                {0, 0, 0, col_w_off + half_w_bytes}, {1, 1, 1, slice_w_bytes}, {0, 0, 0, 1},
+                -1, 0, false, aggressive_cache);
 
-                seq->npu_dma_memcpy_nd(
-                    2,
-                    0,  // Arg_Y
-                    S2MM,
-                    kIT[col],
-                    y_bd_0,
-                    it_channel_0,
-                    {0, 0, 0, y_offset + col * kDesiredM * dout_pad},
-                    {1, 1, kDesiredM, kDesiredN * 4},
-                    {0, 0, dout_pad, 1},
-                    -1, 0, true);
-                seq->npu_dma_memcpy_nd(
-                    2,
-                    0,  // Arg_Y
-                    S2MM,
-                    kIT[col + 4],
-                    y_bd_1,
-                    it_channel_0,
-                    {0, 0, 0, y_offset + col * kDesiredM * dout_pad + 4 * kDesiredN},
-                    {1, 1, kDesiredM, kDesiredN * 4},
-                    {0, 0, dout_pad, 1},
-                    -1, 0, true);
+            seq->npu_dma_memcpy_nd(
+                2, 0, S2MM, kIT[col], y_bd_0, it_channel_0,
+                {0, 0, 0, y_offset + col * m * dy},
+                {1, 1, m, half_cols}, {0, 0, dy, 1},
+                -1, 0, true);
+            seq->npu_dma_memcpy_nd(
+                2, 0, S2MM, kIT[col + 4], y_bd_1, it_channel_0,
+                {0, 0, 0, y_offset + col * m * dy + half_cols},
+                {1, 1, m, half_cols}, {0, 0, dy, 1},
+                -1, 0, true);
 
-                seq->npu_dma_memcpy_nd(
-                    2,
-                    1,  // Arg_X
-                    MM2S,
-                    kIT[2 * col],
-                    x_bd,
-                    it_channel_0,
-                    {0, 0, 0, x_offset + col * kDesiredM * din},
-                    {1, k_div_k, kDesiredM, kDesiredK},
-                    {0, kDesiredK, din, 1},
-                    -1, 0, false);
-            }
+            seq->npu_dma_memcpy_nd(
+                2, 1, MM2S, kIT[2 * col], x_bd, it_channel_0,
+                {0, 0, 0, col * m * din},
+                {1, k_div_k, m, kDesiredK}, {0, kDesiredK, din, 1},
+                -1, 0, false);
+        }
 
-            if (round > 0) {
-                for (int r = 0; r < 4; ++r) {
-                    seq->npu_dma_wait(kIT[r], S2MM, it_channel_0);
-                    seq->npu_dma_wait(kIT[r + 4], S2MM, it_channel_0);
-                }
+        if (j > 0) {
+            for (int r = 0; r < 4; ++r) {
+                seq->npu_dma_wait(kIT[r], S2MM, it_channel_0);
+                seq->npu_dma_wait(kIT[r + 4], S2MM, it_channel_0);
             }
         }
     }
@@ -158,6 +232,16 @@ void build_dequant_mm_512_seq(npu_sequence* seq, uint32_t din, uint32_t dout_pad
     for (int r = 0; r < 4; ++r) {
         seq->npu_dma_wait(kIT[r], S2MM, it_channel_0);
         seq->npu_dma_wait(kIT[r + 4], S2MM, it_channel_0);
+    }
+
+    if (rtm_capable) {
+        if (glu) {
+            rtm_rearm(seq, kDesiredM, RtmYMode::Restore);
+            rtm_set_core_rows(seq, kDesiredM);
+        } else if (m != kDesiredM) {
+            rtm_rearm(seq, kDesiredM, RtmYMode::Plain);
+            rtm_set_core_rows(seq, kDesiredM);
+        }
     }
     seq->cmds2seq();
 }
@@ -188,12 +272,34 @@ void interleave_q4k_weights_2rows(uint8_t* dst, const Q4KView& w, size_t dout_pa
     }
 }
 
+void interleave_q4k_weights_glu(uint8_t* dst, const Q4KView& w) noexcept {
+    // Source w holds [gate (0..p_half-1); up (p_half..2*p_half-1)] in 32-row Q4NX blocks.
+    // Core pair P owns n-slice0 = up[P], n-slice1 = gate[P], emitting contiguous silu(gate)*up channels.
+    const size_t p_half = w.p_blocks / 2;
+    const size_t q = w.q_blocks;
+    const size_t row_bytes = q * kQ4kBlockBytes;
+    const auto* src = reinterpret_cast<const uint8_t*>(w.data);
+
+    uint8_t* out = dst;
+    for (size_t P = 0; P < p_half; ++P) {
+        const uint8_t* up_row = src + (p_half + P) * row_bytes;
+        const uint8_t* gate_row = src + P * row_bytes;
+        for (size_t c = 0; c < q; ++c) {
+            std::memcpy(out, up_row + c * kQ4kBlockBytes, kQ4kBlockBytes);
+            out += kQ4kBlockBytes;
+            std::memcpy(out, gate_row + c * kQ4kBlockBytes, kQ4kBlockBytes);
+            out += kQ4kBlockBytes;
+        }
+    }
+}
+
 }  // namespace
 
 struct XrtNpuLinearExecutor::Impl {
     CpuAvx512LinearExecutor cpu_fallback;
     size_t npu_min_tokens = 16;
     bool enabled = false;
+    bool has_rtm_glu = false;
     std::atomic<uint64_t> dispatch_count{0};
     std::atomic<uint64_t> cpu_fallback_calls{0};
     uint64_t timed_npu_calls = 0;
@@ -213,8 +319,13 @@ struct XrtNpuLinearExecutor::Impl {
     struct ShapeKey {
         uint32_t din;
         uint32_t dout_pad;
+        uint32_t m_core;
+        bool glu;
         bool operator<(const ShapeKey& o) const noexcept {
-            return din != o.din ? din < o.din : dout_pad < o.dout_pad;
+            if (din != o.din) return din < o.din;
+            if (dout_pad != o.dout_pad) return dout_pad < o.dout_pad;
+            if (m_core != o.m_core) return m_core < o.m_core;
+            return glu < o.glu;
         }
     };
 
@@ -222,12 +333,14 @@ struct XrtNpuLinearExecutor::Impl {
         uint32_t din = 0;
         uint32_t dout_valid = 0;
         uint32_t dout_pad = 0;
+        bool glu = false;
         buffer<uint8_t> weight_bo;
-        xrt::run run;
+        std::map<uint32_t, xrt::run> runs_by_m;
     };
 
     std::map<ShapeKey, npu_app> apps;
     std::unordered_map<const int8_t*, PreparedWeight> weights;
+    std::unordered_map<const int8_t*, PreparedWeight> glu_weights;
 
     Impl(FixedThreadPool& pool, const XrtExecutorConfig& cfg)
         : cpu_fallback(pool), npu_min_tokens(cfg.npu_min_tokens) {
@@ -247,6 +360,8 @@ struct XrtNpuLinearExecutor::Impl {
         if (cfg.mm_xclbin_path.empty()) {
             throw std::invalid_argument("XrtNpuLinearExecutor requires mm_xclbin_path");
         }
+        has_rtm_glu = cfg.enable_rtm_glu &&
+            (cfg.mm_xclbin_path.find("mm_rtm2_glu") != std::string::npos);
 
         if (cfg.borrowed_xcl_handle != nullptr) {
             device = std::make_unique<xrt::device>(
@@ -269,23 +384,37 @@ struct XrtNpuLinearExecutor::Impl {
         enabled = true;
     }
 
-    npu_app& get_or_build_app(uint32_t din, uint32_t dout_pad) {
-        const ShapeKey key{din, dout_pad};
+    npu_app& get_or_build_app(uint32_t din, uint32_t dout_pad, uint32_t m_core, bool glu) {
+        const ShapeKey key{din, dout_pad, m_core, glu};
         auto it = apps.find(key);
         if (it != apps.end()) {
             return it->second;
         }
         npu_app app = mm_mgr->create_app();
-        build_dequant_mm_512_seq(app.seq(), din, dout_pad);
+        build_dequant_mm_rtm_seq(app.seq(), din, dout_pad, m_core, glu, has_rtm_glu);
         auto [inserted, _] = apps.emplace(key, std::move(app));
         return inserted->second;
     }
 
-    PreparedWeight* prepare_locked(const Q4KView& w) {
+    xrt::run& get_or_build_run(PreparedWeight& pw, uint32_t m_core) {
+        auto it = pw.runs_by_m.find(m_core);
+        if (it != pw.runs_by_m.end()) {
+            return it->second;
+        }
+        npu_app& app = get_or_build_app(pw.din, pw.dout_pad, m_core, pw.glu);
+        auto [inserted, _] = pw.runs_by_m.emplace(
+            m_core, app.create_run(shared_bo_y, shared_bo_x, pw.weight_bo));
+        return inserted->second;
+    }
+
+    PreparedWeight* prepare_locked(const Q4KView& w, bool glu) {
         if (!enabled || !w.data || w.rows == 0 || w.cols == 0) {
             return nullptr;
         }
         if ((w.cols % kDesiredK) != 0 || w.cols > kMaxDin) {
+            return nullptr;
+        }
+        if (glu && (!has_rtm_glu || (w.rows % 1024) != 0)) {
             return nullptr;
         }
         const uint32_t dout_pad = static_cast<uint32_t>(round_up(w.rows, kPadDoutAlign));
@@ -293,8 +422,9 @@ struct XrtNpuLinearExecutor::Impl {
             return nullptr;
         }
 
-        auto existing = weights.find(w.data);
-        if (existing != weights.end()) {
+        auto& table = glu ? glu_weights : weights;
+        auto existing = table.find(w.data);
+        if (existing != table.end()) {
             return &existing->second;
         }
 
@@ -305,16 +435,74 @@ struct XrtNpuLinearExecutor::Impl {
         pw.din = din;
         pw.dout_valid = static_cast<uint32_t>(w.rows);
         pw.dout_pad = dout_pad;
+        pw.glu = glu;
         pw.weight_bo = mm_mgr->create_bo_buffer<uint8_t>(bo_bytes);
-        interleave_q4k_weights_2rows(pw.weight_bo.data(), w, dout_pad);
+        if (glu) {
+            interleave_q4k_weights_glu(pw.weight_bo.data(), w);
+        } else {
+            interleave_q4k_weights_2rows(pw.weight_bo.data(), w, dout_pad);
+        }
         pw.weight_bo.sync_to_device();
 
-        npu_app& app = get_or_build_app(din, dout_pad);
-        // Kernel arg order from dequant_mm_512x512x512/host/seq_gen.hpp: (Arg_Y=0, Arg_X=1, Arg_W=2)
-        pw.run = app.create_run(shared_bo_y, shared_bo_x, pw.weight_bo);
-
-        auto [inserted, _] = weights.emplace(w.data, std::move(pw));
+        auto [inserted, _] = table.emplace(w.data, std::move(pw));
+        get_or_build_run(inserted->second, kDesiredM);
         return &inserted->second;
+    }
+
+    void execute_prepared(PreparedWeight& pw, const bf16_t* x, bf16_t* y, size_t m_tokens) {
+        using clock = std::chrono::steady_clock;
+        timed_npu_calls += 1;
+
+        const size_t din = pw.din;
+        const size_t dout_valid = pw.glu ? (pw.dout_valid / 2) : pw.dout_valid;
+        const size_t dout_pad = pw.glu ? (pw.dout_pad / 2) : pw.dout_pad;
+        auto* bo_x = reinterpret_cast<bf16_t*>(shared_bo_x.data());
+        const auto* bo_y = reinterpret_cast<const bf16_t*>(shared_bo_y.data());
+
+        for (size_t off = 0; off < m_tokens; off += kChunkM) {
+            const auto t0 = clock::now();
+            const size_t chunk = std::min<size_t>(kChunkM, m_tokens - off);
+            const uint32_t m_core = has_rtm_glu ? rtm_pick_core_m(chunk) : kDesiredM;
+            const size_t covered = static_cast<size_t>(m_core) * 4;
+            const size_t copy_elems = chunk * din;
+            std::memcpy(bo_x, x + off * din, copy_elems * sizeof(bf16_t));
+            if (chunk < covered) {
+                std::memset(bo_x + copy_elems, 0, (covered * din - copy_elems) * sizeof(bf16_t));
+            }
+
+            const size_t x_sync_bytes = std::min<size_t>(
+                shared_bo_x.bo().size(),
+                round_up(covered * din * sizeof(bf16_t), 4096));
+            shared_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
+            const auto t1 = clock::now();
+
+            xrt::run& run = get_or_build_run(pw, m_core);
+            run.start();
+            flm::npu::wait_for_completion(run, pw.glu ? "raon_dequant_mm_rtm_glu" : "raon_dequant_mm_rtm");
+            dispatch_count.fetch_add(1, std::memory_order_relaxed);
+            timed_dispatches += 1;
+            const auto t2 = clock::now();
+
+            const size_t y_sync_bytes = std::min<size_t>(
+                shared_bo_y.bo().size(),
+                round_up(chunk * dout_pad * sizeof(bf16_t), 4096));
+            shared_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
+
+            if (dout_valid == dout_pad) {
+                std::memcpy(y + off * dout_valid, bo_y, chunk * dout_valid * sizeof(bf16_t));
+            } else {
+                for (size_t r = 0; r < chunk; ++r) {
+                    std::memcpy(
+                        y + (off + r) * dout_valid,
+                        bo_y + r * dout_pad,
+                        dout_valid * sizeof(bf16_t));
+                }
+            }
+            const auto t3 = clock::now();
+            h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        }
     }
 };
 
@@ -325,11 +513,22 @@ XrtNpuLinearExecutor::~XrtNpuLinearExecutor() = default;
 
 void XrtNpuLinearExecutor::prepare_q4k_weight(const Q4KView& w) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->prepare_locked(w);
+    impl_->prepare_locked(w, false);
+}
+
+void XrtNpuLinearExecutor::prepare_q4k_swiglu_weight(const Q4KView& w) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->prepare_locked(w, true)) {
+        impl_->prepare_locked(w, false);
+    }
 }
 
 bool XrtNpuLinearExecutor::is_npu_active() const noexcept {
     return impl_->enabled;
+}
+
+bool XrtNpuLinearExecutor::supports_fused_swiglu() const noexcept {
+    return impl_->enabled && impl_->has_rtm_glu;
 }
 
 uint64_t XrtNpuLinearExecutor::npu_dispatch_count() const noexcept {
@@ -370,64 +569,34 @@ void XrtNpuLinearExecutor::linear_q4k(
     }
 
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    Impl::PreparedWeight* pw = impl_->prepare_locked(w);
+    Impl::PreparedWeight* pw = impl_->prepare_locked(w, false);
     if (!pw) {
         impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
         impl_->cpu_fallback.linear_q4k(x, w, y, m_tokens);
         return;
     }
+    impl_->execute_prepared(*pw, x, y, m_tokens);
+}
 
-    using clock = std::chrono::steady_clock;
-    impl_->timed_npu_calls += 1;
+void XrtNpuLinearExecutor::linear_q4k_swiglu(
+    const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) {
+    if (m_tokens == 0) return;
 
-    const size_t din = pw->din;
-    const size_t dout_valid = pw->dout_valid;
-    const size_t dout_pad = pw->dout_pad;
-    auto* bo_x = reinterpret_cast<bf16_t*>(impl_->shared_bo_x.data());
-    const auto* bo_y = reinterpret_cast<const bf16_t*>(impl_->shared_bo_y.data());
-
-    for (size_t off = 0; off < m_tokens; off += kChunkM) {
-        const auto t0 = clock::now();
-        const size_t chunk = std::min<size_t>(kChunkM, m_tokens - off);
-        const size_t copy_elems = chunk * din;
-        std::memcpy(bo_x, x + off * din, copy_elems * sizeof(bf16_t));
-        if (chunk < kChunkM) {
-            std::memset(bo_x + copy_elems, 0, (kChunkM * din - copy_elems) * sizeof(bf16_t));
-        }
-
-        // Sync active prefix (page-aligned size up to full active X slice)
-        const size_t x_sync_bytes = std::min<size_t>(
-            impl_->shared_bo_x.bo().size(),
-            round_up(kChunkM * din * sizeof(bf16_t), 4096));
-        impl_->shared_bo_x.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, x_sync_bytes, 0);
-        const auto t1 = clock::now();
-
-        pw->run.start();
-        flm::npu::wait_for_completion(pw->run, "raon_dequant_mm_512");
-        impl_->dispatch_count.fetch_add(1, std::memory_order_relaxed);
-        impl_->timed_dispatches += 1;
-        const auto t2 = clock::now();
-
-        const size_t y_sync_bytes = std::min<size_t>(
-            impl_->shared_bo_y.bo().size(),
-            round_up(chunk * dout_pad * sizeof(bf16_t), 4096));
-        impl_->shared_bo_y.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_sync_bytes, 0);
-
-        if (dout_valid == dout_pad) {
-            std::memcpy(y + off * dout_valid, bo_y, chunk * dout_valid * sizeof(bf16_t));
-        } else {
-            for (size_t r = 0; r < chunk; ++r) {
-                std::memcpy(
-                    y + (off + r) * dout_valid,
-                    bo_y + r * dout_pad,
-                    dout_valid * sizeof(bf16_t));
-            }
-        }
-        const auto t3 = clock::now();
-        impl_->h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        impl_->ert_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        impl_->d2h_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    if (!impl_->enabled || !impl_->has_rtm_glu || m_tokens < impl_->npu_min_tokens ||
+        (w.cols % kDesiredK) != 0 || w.cols > kMaxDin || (w.rows % 1024) != 0) {
+        impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        impl_->cpu_fallback.linear_q4k_swiglu(x, w, y, m_tokens);
+        return;
     }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    Impl::PreparedWeight* pw = impl_->prepare_locked(w, true);
+    if (!pw) {
+        impl_->cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        impl_->cpu_fallback.linear_q4k_swiglu(x, w, y, m_tokens);
+        return;
+    }
+    impl_->execute_prepared(*pw, x, y, m_tokens);
 }
 
 void XrtNpuLinearExecutor::linear_q8_npu(

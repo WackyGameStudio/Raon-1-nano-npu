@@ -295,8 +295,13 @@ void RaonModel::set_linear_executor(std::unique_ptr<ILinearExecutor> executor) {
 void RaonModel::prepare_weights_for_executor() {
     if (!linear_ || !loaded_) return;
     linear_->prepare_q4k_weight(ple_emb_proj_);
+    const bool fused_glu = linear_->supports_fused_swiglu();
     for (const auto& lw : layers_) {
-        linear_->prepare_q4k_weight(lw.mlp_gate_up);
+        if (fused_glu) {
+            linear_->prepare_q4k_swiglu_weight(lw.mlp_gate_up);
+        } else {
+            linear_->prepare_q4k_weight(lw.mlp_gate_up);
+        }
         linear_->prepare_q4k_weight(lw.mlp_down);
         if (lw.is_rda) {
             linear_->prepare_q4k_weight(lw.rda.qkvgf_a_proj);
@@ -304,6 +309,7 @@ void RaonModel::prepare_weights_for_executor() {
         } else {
             linear_->prepare_q4k_weight(lw.mla.qkv_a_g_proj);
             linear_->prepare_q4k_weight(lw.mla.q_b_proj);
+            linear_->prepare_q4k_weight(lw.mla.kv_b_proj);
             linear_->prepare_q4k_weight(lw.mla.o_proj);
         }
     }
@@ -1547,6 +1553,222 @@ void RaonModel::run_mla_batch(
     });
 }
 
+void RaonModel::run_mla_unabsorbed_batch(
+    size_t layer_idx,
+    size_t ctx_start,
+    size_t T,
+    const bf16_t* mla_q_batch,
+    const bf16_t* mla_in_batch,
+    size_t mla_in_dim,
+    size_t g_offset,
+    bf16_t* mla_ctx_batch) {
+    const auto& lw = layers_[layer_idx];
+    const auto& m = lw.mla;
+    const size_t n_heads = cfg_.num_attention_heads;  // 32
+    const size_t kv_lora = cfg_.kv_lora_rank;         // 512
+    const size_t qk_nope = cfg_.qk_nope_head_dim;     // 128
+    const size_t qk_pe = cfg_.qk_rope_head_dim;       // 64
+    const size_t v_dim = cfg_.v_head_dim;             // 128
+    const size_t q_hd = qk_nope + qk_pe;              // 192
+    const size_t q_dim = n_heads * q_hd;              // 6144
+    const size_t ctx_dim = n_heads * v_dim;           // 4096
+    const size_t latent_width = kv_lora + qk_pe;      // 576
+    const size_t kv_exp_dim = n_heads * (qk_nope + v_dim);  // 8192
+    const bf16_t* cache_base = mla_latent_cache_[lw.mla_cache_idx].data();
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(q_hd));
+    const size_t max_kv = ctx_start + T;
+
+    // 1. Gather contiguous [max_kv, 512] normalized latents & expand via kv_b_proj [8192, 512] on NPU
+    std::vector<bf16_t> kv_lat_contig(max_kv * kv_lora);
+    const size_t s_grain = std::max<size_t>(1, max_kv / (pool_.num_threads() * 2));
+    pool_.parallel_for(max_kv, s_grain, [&](size_t sb, size_t se) {
+        for (size_t s = sb; s < se; ++s) {
+            std::memcpy(
+                kv_lat_contig.data() + s * kv_lora,
+                cache_base + s * latent_width,
+                kv_lora * sizeof(bf16_t));
+        }
+    });
+    std::vector<bf16_t> kv_exp(max_kv * kv_exp_dim);
+    linear_->linear_q4k(kv_lat_contig.data(), m.kv_b_proj, kv_exp.data(), max_kv);
+
+    // 2. Head-parallel 4-query shared-KV unabsorbed causal attention (d_k=192, d_v=128)
+    pool_.parallel_for(n_heads, 2, [&](size_t h_begin, size_t h_end) {
+        std::vector<bf16_t> k_h(max_kv * q_hd);
+        std::vector<bf16_t> v_h(max_kv * v_dim);
+        std::vector<float> scores(4 * max_kv);
+
+        for (size_t h = h_begin; h < h_end; ++h) {
+            for (size_t s = 0; s < max_kv; ++s) {
+                const bf16_t* src_kv = kv_exp.data() + s * kv_exp_dim + h * (qk_nope + v_dim);
+                const bf16_t* src_pe = cache_base + s * latent_width + kv_lora;
+                bf16_t* dst_k = k_h.data() + s * q_hd;
+                std::memcpy(dst_k, src_kv, qk_nope * sizeof(bf16_t));
+                std::memcpy(dst_k + qk_nope, src_pe, qk_pe * sizeof(bf16_t));
+                std::memcpy(v_h.data() + s * v_dim, src_kv + qk_nope, v_dim * sizeof(bf16_t));
+            }
+
+            size_t t0 = 0;
+            for (; t0 + 4 <= T; t0 += 4) {
+                const size_t shared_len = ctx_start + t0 + 1;
+                alignas(64) float q0[192], q1[192], q2[192], q3[192];
+                const bf16_t* qp0 = mla_q_batch + (t0 + 0) * q_dim + h * q_hd;
+                const bf16_t* qp1 = mla_q_batch + (t0 + 1) * q_dim + h * q_hd;
+                const bf16_t* qp2 = mla_q_batch + (t0 + 2) * q_dim + h * q_hd;
+                const bf16_t* qp3 = mla_q_batch + (t0 + 3) * q_dim + h * q_hd;
+                for (size_t d = 0; d < q_hd; d += 16) {
+                    _mm512_storeu_ps(q0 + d, load_bf16_16_as_f32_v(qp0 + d));
+                    _mm512_storeu_ps(q1 + d, load_bf16_16_as_f32_v(qp1 + d));
+                    _mm512_storeu_ps(q2 + d, load_bf16_16_as_f32_v(qp2 + d));
+                    _mm512_storeu_ps(q3 + d, load_bf16_16_as_f32_v(qp3 + d));
+                }
+
+                float* sc0 = scores.data() + 0 * max_kv;
+                float* sc1 = scores.data() + 1 * max_kv;
+                float* sc2 = scores.data() + 2 * max_kv;
+                float* sc3 = scores.data() + 3 * max_kv;
+                float max_s[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+
+                for (size_t s = 0; s < shared_len; ++s) {
+                    const bf16_t* kh = k_h.data() + s * q_hd;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                    for (size_t d = 0; d < q_hd; d += 16) {
+                        const __m512 vk = load_bf16_16_as_f32_v(kh + d);
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + d), vk, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + d), vk, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + d), vk, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + d), vk, a3);
+                    }
+                    const float s0 = hsum_f32_v(a0) * softmax_scale;
+                    const float s1 = hsum_f32_v(a1) * softmax_scale;
+                    const float s2 = hsum_f32_v(a2) * softmax_scale;
+                    const float s3 = hsum_f32_v(a3) * softmax_scale;
+                    sc0[s] = s0; sc1[s] = s1; sc2[s] = s2; sc3[s] = s3;
+                    if (s0 > max_s[0]) max_s[0] = s0;
+                    if (s1 > max_s[1]) max_s[1] = s1;
+                    if (s2 > max_s[2]) max_s[2] = s2;
+                    if (s3 > max_s[3]) max_s[3] = s3;
+                }
+
+                const float* q_ptrs[4] = {q0, q1, q2, q3};
+                for (size_t q = 1; q < 4; ++q) {
+                    const float* qvec = q_ptrs[q];
+                    float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    for (size_t s = shared_len; s < q_len; ++s) {
+                        const bf16_t* kh = k_h.data() + s * q_hd;
+                        __m512 a = _mm512_setzero_ps();
+                        for (size_t d = 0; d < q_hd; d += 16) {
+                            a = _mm512_fmadd_ps(_mm512_loadu_ps(qvec + d), load_bf16_16_as_f32_v(kh + d), a);
+                        }
+                        const float sv = hsum_f32_v(a) * softmax_scale;
+                        scq[s] = sv;
+                        if (sv > max_s[q]) max_s[q] = sv;
+                    }
+                }
+
+                for (size_t q = 0; q < 4; ++q) {
+                    float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    double sum_exp = 0.0;
+                    for (size_t s = 0; s < q_len; ++s) {
+                        const float w = std::exp(scq[s] - max_s[q]);
+                        scq[s] = w;
+                        sum_exp += static_cast<double>(w);
+                    }
+                    const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+                    for (size_t s = 0; s < q_len; ++s) {
+                        scq[s] = bf16_to_f32(f32_to_bf16_rne(scq[s] * inv_sum));
+                    }
+                }
+
+                alignas(64) float out0[128]{}, out1[128]{}, out2[128]{}, out3[128]{};
+                for (size_t s = 0; s < shared_len; ++s) {
+                    const bf16_t* vh = v_h.data() + s * v_dim;
+                    const __m512 p0 = _mm512_set1_ps(sc0[s]);
+                    const __m512 p1 = _mm512_set1_ps(sc1[s]);
+                    const __m512 p2 = _mm512_set1_ps(sc2[s]);
+                    const __m512 p3 = _mm512_set1_ps(sc3[s]);
+                    for (size_t d = 0; d < v_dim; d += 16) {
+                        const __m512 vv = load_bf16_16_as_f32_v(vh + d);
+                        _mm512_storeu_ps(out0 + d, _mm512_fmadd_ps(p0, vv, _mm512_loadu_ps(out0 + d)));
+                        _mm512_storeu_ps(out1 + d, _mm512_fmadd_ps(p1, vv, _mm512_loadu_ps(out1 + d)));
+                        _mm512_storeu_ps(out2 + d, _mm512_fmadd_ps(p2, vv, _mm512_loadu_ps(out2 + d)));
+                        _mm512_storeu_ps(out3 + d, _mm512_fmadd_ps(p3, vv, _mm512_loadu_ps(out3 + d)));
+                    }
+                }
+                float* out_ptrs[4] = {out0, out1, out2, out3};
+                for (size_t q = 1; q < 4; ++q) {
+                    float* oq = out_ptrs[q];
+                    const float* scq = scores.data() + q * max_kv;
+                    const size_t q_len = shared_len + q;
+                    for (size_t s = shared_len; s < q_len; ++s) {
+                        const __m512 pq = _mm512_set1_ps(scq[s]);
+                        const bf16_t* vh = v_h.data() + s * v_dim;
+                        for (size_t d = 0; d < v_dim; d += 16) {
+                            _mm512_storeu_ps(oq + d, _mm512_fmadd_ps(pq, load_bf16_16_as_f32_v(vh + d), _mm512_loadu_ps(oq + d)));
+                        }
+                    }
+                }
+
+                for (size_t q = 0; q < 4; ++q) {
+                    const float* oq = out_ptrs[q];
+                    const bf16_t* gh = mla_in_batch + (t0 + q) * mla_in_dim + g_offset + h * v_dim;
+                    bf16_t* dst = mla_ctx_batch + (t0 + q) * ctx_dim + h * v_dim;
+                    for (size_t d = 0; d < v_dim; ++d) {
+                        const bf16_t ctx_bf16 = f32_to_bf16_rne(oq[d]);
+                        const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
+                        dst[d] = f32_to_bf16_rne(bf16_to_f32(ctx_bf16) * bf16_to_f32(gate_bf16));
+                    }
+                }
+            }
+            for (; t0 < T; ++t0) {
+                const size_t q_len = ctx_start + t0 + 1;
+                alignas(64) float qv[192];
+                const bf16_t* qp = mla_q_batch + t0 * q_dim + h * q_hd;
+                for (size_t d = 0; d < q_hd; d += 16) {
+                    _mm512_storeu_ps(qv + d, load_bf16_16_as_f32_v(qp + d));
+                }
+                float* sc = scores.data();
+                float max_s = -INFINITY;
+                for (size_t s = 0; s < q_len; ++s) {
+                    const bf16_t* kh = k_h.data() + s * q_hd;
+                    __m512 a = _mm512_setzero_ps();
+                    for (size_t d = 0; d < q_hd; d += 16) {
+                        a = _mm512_fmadd_ps(_mm512_loadu_ps(qv + d), load_bf16_16_as_f32_v(kh + d), a);
+                    }
+                    const float sv = hsum_f32_v(a) * softmax_scale;
+                    sc[s] = sv;
+                    if (sv > max_s) max_s = sv;
+                }
+                double sum_exp = 0.0;
+                for (size_t s = 0; s < q_len; ++s) {
+                    const float w = std::exp(sc[s] - max_s);
+                    sc[s] = w;
+                    sum_exp += static_cast<double>(w);
+                }
+                const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+                alignas(64) float out[128]{};
+                for (size_t s = 0; s < q_len; ++s) {
+                    const __m512 wp = _mm512_set1_ps(bf16_to_f32(f32_to_bf16_rne(sc[s] * inv_sum)));
+                    const bf16_t* vh = v_h.data() + s * v_dim;
+                    for (size_t d = 0; d < v_dim; d += 16) {
+                        _mm512_storeu_ps(out + d, _mm512_fmadd_ps(wp, load_bf16_16_as_f32_v(vh + d), _mm512_loadu_ps(out + d)));
+                    }
+                }
+                const bf16_t* gh = mla_in_batch + t0 * mla_in_dim + g_offset + h * v_dim;
+                bf16_t* dst = mla_ctx_batch + t0 * ctx_dim + h * v_dim;
+                for (size_t d = 0; d < v_dim; ++d) {
+                    const bf16_t ctx_bf16 = f32_to_bf16_rne(out[d]);
+                    const bf16_t gate_bf16 = f32_to_bf16_rne(sigmoid_f32(bf16_to_f32(gh[d])));
+                    dst[d] = f32_to_bf16_rne(bf16_to_f32(ctx_bf16) * bf16_to_f32(gate_bf16));
+                }
+            }
+        }
+    });
+}
+
 void RaonModel::run_ple_gate(
     size_t layer_idx,
     const float* per_layer_vec,
@@ -2024,10 +2246,17 @@ const bf16_t* RaonModel::prefill(
                 });
                 linear_->linear_q4k(mla_q_lat_batch.data(), lw.mla.q_b_proj, mla_q_batch.data(), T);
                 const auto t1 = prof ? clock::now() : clock::time_point{};
-                run_mla_batch(
-                    L, ctx_start, T,
-                    mla_q_batch.data(), mla_in_batch.data(), mla_in_dim, mla_g_off,
-                    mla_ctx_batch.data());
+                if (use_unabsorbed_mla_ && (ctx_start + T) >= 64) {
+                    run_mla_unabsorbed_batch(
+                        L, ctx_start, T,
+                        mla_q_batch.data(), mla_in_batch.data(), mla_in_dim, mla_g_off,
+                        mla_ctx_batch.data());
+                } else {
+                    run_mla_batch(
+                        L, ctx_start, T,
+                        mla_q_batch.data(), mla_in_batch.data(), mla_in_dim, mla_g_off,
+                        mla_ctx_batch.data());
+                }
                 const auto t2 = prof ? clock::now() : clock::time_point{};
                 linear_->linear_q4k(mla_ctx_batch.data(), lw.mla.o_proj, branch_out_batch.data(), T);
                 if (prof) {
@@ -2052,20 +2281,24 @@ const bf16_t* RaonModel::prefill(
                 stream_batch.data(), T, h_pre_batch.data(), lw.post_attn_norm, branch_in_batch.data());
             if (prof) profile_.mhc_ms += ms_since(t_m1, clock::now());
 
-            // Batched MLP Gate+Up -> parallel SwiGLU -> Batched MLP Down
+            // Batched MLP Gate+Up -> SwiGLU (fused on NPU when supported) -> Batched MLP Down
             const auto t_mlp0 = prof ? clock::now() : clock::time_point{};
-            linear_->linear_q4k(branch_in_batch.data(), lw.mlp_gate_up, mlp_gate_up_batch.data(), T);
-            pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
-                for (size_t t = tb; t < te; ++t) {
-                    const bf16_t* gu = mlp_gate_up_batch.data() + t * (2 * I);
-                    bf16_t* act = mlp_act_batch.data() + t * I;
-                    for (size_t i = 0; i < I; ++i) {
-                        const float g = silu_f32(bf16_to_f32(gu[i]));
-                        const float u = bf16_to_f32(gu[I + i]);
-                        act[i] = f32_to_bf16_rne(g * u);
+            if (linear_->supports_fused_swiglu() && T >= 16) {
+                linear_->linear_q4k_swiglu(branch_in_batch.data(), lw.mlp_gate_up, mlp_act_batch.data(), T);
+            } else {
+                linear_->linear_q4k(branch_in_batch.data(), lw.mlp_gate_up, mlp_gate_up_batch.data(), T);
+                pool_.parallel_for(T, t_grain, [&](size_t tb, size_t te) {
+                    for (size_t t = tb; t < te; ++t) {
+                        const bf16_t* gu = mlp_gate_up_batch.data() + t * (2 * I);
+                        bf16_t* act = mlp_act_batch.data() + t * I;
+                        for (size_t i = 0; i < I; ++i) {
+                            const float g = silu_f32(bf16_to_f32(gu[i]));
+                            const float u = bf16_to_f32(gu[I + i]);
+                            act[i] = f32_to_bf16_rne(g * u);
+                        }
                     }
-                }
-            });
+                });
+            }
             linear_->linear_q4k(mlp_act_batch.data(), lw.mlp_down, branch_out_batch.data(), T);
             if (prof) profile_.mlp_ms += ms_since(t_mlp0, clock::now());
 

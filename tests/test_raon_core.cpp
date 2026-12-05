@@ -87,7 +87,7 @@ bool run_npu_gemm_unit_tests(
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 0.5f);
 
-    for (size_t m_tokens : {size_t{28}, size_t{512}}) {
+    for (size_t m_tokens : {size_t{28}, size_t{128}, size_t{512}}) {
         for (const auto& c : cases) {
             std::vector<raon::bf16_t> x(m_tokens * c.view.cols);
             for (auto& v : x) v = raon::f32_to_bf16_rne(nd(rng));
@@ -112,6 +112,36 @@ bool run_npu_gemm_unit_tests(
                       << " cos=" << cos << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
             if (cos < 0.995) {
                 std::cerr << "FAIL: NPU GEMM parity cosine < 0.995 on " << c.name << "\n";
+                return false;
+            }
+        }
+    }
+    if (npu_exec.supports_fused_swiglu()) {
+        const auto& mlp_w = cases.back().view;
+        npu_exec.prepare_q4k_swiglu_weight(mlp_w);
+        const size_t half_rows = mlp_w.rows / 2;
+        for (size_t m_tokens : {size_t{28}, size_t{128}, size_t{512}}) {
+            std::vector<raon::bf16_t> x(m_tokens * mlp_w.cols);
+            for (auto& v : x) v = raon::f32_to_bf16_rne(nd(rng));
+            std::vector<raon::bf16_t> y_cpu(m_tokens * half_rows);
+            std::vector<raon::bf16_t> y_npu(m_tokens * half_rows);
+
+            const auto tc0 = std::chrono::steady_clock::now();
+            cpu_exec.linear_q4k_swiglu(x.data(), mlp_w, y_cpu.data(), m_tokens);
+            const auto tc1 = std::chrono::steady_clock::now();
+
+            npu_exec.linear_q4k_swiglu(x.data(), mlp_w, y_npu.data(), m_tokens);
+            const auto tn0 = std::chrono::steady_clock::now();
+            npu_exec.linear_q4k_swiglu(x.data(), mlp_w, y_npu.data(), m_tokens);
+            const auto tn1 = std::chrono::steady_clock::now();
+
+            const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            const double npu_ms = std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+            const double cos = cosine_bf16(y_cpu.data(), y_npu.data(), y_cpu.size());
+            std::cout << "  [NPU FUSED SwiGLU M=" << m_tokens << "] " << cases.back().name
+                      << " cos=" << cos << " cpu=" << cpu_ms << " ms npu=" << npu_ms << " ms\n";
+            if (cos < 0.995) {
+                std::cerr << "FAIL: NPU Fused SwiGLU parity cosine < 0.995 at M=" << m_tokens << "\n";
                 return false;
             }
         }
@@ -283,12 +313,14 @@ int main(int argc, char** argv) {
 
             model.clear_context();
             model.set_use_wy_rda(false);
+            model.set_use_unabsorbed_mla(false);
             const raon::bf16_t* lg_ser = model.prefill(ids.data(), ids.size(), cb_ser);
             std::vector<raon::bf16_t> ser_copy(lg_ser, lg_ser + V);
             const int32_t top1_ser = static_cast<int32_t>(argmax_bf16(ser_copy.data(), V));
 
             model.clear_context();
             model.set_use_wy_rda(true);
+            model.set_use_unabsorbed_mla(false);
             const raon::bf16_t* lg_wy = model.prefill(ids.data(), ids.size(), cb_wy);
             const int32_t top1_wy = static_cast<int32_t>(argmax_bf16(lg_wy, V));
             const double wy_cos = cosine_bf16(ser_copy.data(), lg_wy, V);
@@ -321,6 +353,33 @@ int main(int argc, char** argv) {
                 return 6;
             }
         }
+
+        // 3c. Unabsorbed vs Absorbed MLA parity check on L=128 and L=512 (CPU check)
+        for (size_t check_len : {size_t{128}, size_t{512}}) {
+            std::vector<int32_t> ids(check_len);
+            for (size_t i = 0; i < check_len; ++i) {
+                ids[i] = prompt_ids[i % prompt_ids.size()];
+            }
+            model.clear_context();
+            model.set_use_wy_rda(true);
+            model.set_use_unabsorbed_mla(false);
+            const raon::bf16_t* lg_abs = model.prefill(ids.data(), ids.size());
+            std::vector<raon::bf16_t> abs_copy(lg_abs, lg_abs + V);
+            const int32_t top1_abs = static_cast<int32_t>(argmax_bf16(abs_copy.data(), V));
+
+            model.clear_context();
+            model.set_use_unabsorbed_mla(true);
+            const raon::bf16_t* lg_unabs = model.prefill(ids.data(), ids.size());
+            const int32_t top1_unabs = static_cast<int32_t>(argmax_bf16(lg_unabs, V));
+            const double mla_cos = cosine_bf16(abs_copy.data(), lg_unabs, V);
+            std::cout << "[PASS] Unabsorbed vs Absorbed MLA parity (L=" << check_len << "): top1="
+                      << top1_unabs << " (absorbed=" << top1_abs << ") cos=" << mla_cos << "\n";
+            if (top1_unabs != top1_abs || mla_cos < 0.995) {
+                std::cerr << "FAIL: Unabsorbed vs Absorbed MLA parity failed at L=" << check_len << "\n";
+                return 6;
+            }
+        }
+        model.set_use_unabsorbed_mla(true);
     }
 
     // 3. Prefill N vs Prefill (N-1) + Forward 1 consistency check

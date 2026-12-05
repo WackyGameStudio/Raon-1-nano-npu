@@ -23,6 +23,10 @@ struct XrtExecutorConfig {
     size_t npu_min_tokens = 16;
 
     bool enable_preemption = false;
+
+    /// Enable RTM dynamic row sizing + fused GLU (`mm_rtm2_glu.xclbin`).
+    /// Auto-detected when `mm_xclbin_path` contains "mm_rtm2_glu".
+    bool enable_rtm_glu = true;
 };
 
 #ifdef RAON_HAS_XRT
@@ -39,13 +43,18 @@ public:
     XrtNpuLinearExecutor& operator=(const XrtNpuLinearExecutor&) = delete;
 
     void prepare_q4k_weight(const Q4KView& w) override;
+    void prepare_q4k_swiglu_weight(const Q4KView& w) override;
 
     bool is_npu_active() const noexcept override;
+    bool supports_fused_swiglu() const noexcept override;
     uint64_t npu_dispatch_count() const noexcept override;
     NpuTimingStats npu_timing_stats() const noexcept override;
     void reset_npu_timing() noexcept override;
 
     void linear_q4k(
+        const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
+
+    void linear_q4k_swiglu(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
 
     void linear_q8_npu(

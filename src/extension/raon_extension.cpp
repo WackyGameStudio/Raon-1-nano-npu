@@ -85,6 +85,11 @@ std::string resolve_mm_xclbin(const flm_backend_create_context_v1& ctx) {
     const fs::path asset_root(to_string(ctx.asset_root));
     const fs::path exe_dir = host_executable_dir();
     const fs::path candidates[] = {
+        ext_root.empty() ? fs::path{} : (ext_root / "xclbins" / "mm_rtm2_glu.xclbin"),
+        asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "mm_rtm2_glu.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / "xclbins" / "D3-Edge-NPU2" / "mm_rtm2_glu.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / "xclbins" / "Qwen3.5-4B-NPU2" / "mm_rtm2_glu.xclbin"),
+        exe_dir.empty() ? fs::path{} : (exe_dir / ".." / "share" / "flm" / "xclbins" / "D3-Edge-NPU2" / "mm_rtm2_glu.xclbin"),
         ext_root.empty() ? fs::path{} : (ext_root / "xclbins" / "mm.xclbin"),
         asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "mm.xclbin"),
         asset_root.empty() ? fs::path{} : (asset_root / "xclbins" / "Qwen3.5-2B-NPU2" / "mm.xclbin"),

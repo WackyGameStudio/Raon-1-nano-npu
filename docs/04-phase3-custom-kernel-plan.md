@@ -1,0 +1,118 @@
+# Phase 3 Implementation Plan: XDNA 2 Kernel Optimization & Custom `amd/IRON` Bitstreams
+
+## 1. Purpose & Measured Starting Point (Phase 2.5 Baseline)
+
+Phase 2.5 (`14840a8`) brought **Prefill `L = 512` from `65.55 tok/s` to `278.12 tok/s` (`4.24x`)** and live `flm.exe serve` (`430 tok`) to **`291.84 tok/s`** using only the shipped fixed-512 `mm.xclbin`. Per-stage profiling (`docs/03-phase25-profiling-report.md`) proved that all 103 `Q4_K` NPU dispatches account for only **222.0 ms (12.1%)** at `L = 512` and **5.8%** at `L = 4096`, while remaining CPU stages dominate:
+
+| Workload | Baseline (Phase 2.5 NPU) | #1 Bottleneck | #2 Bottleneck | #3 Bottleneck |
+|---|---:|---|---|---|
+| Prefill `L = 28` | `104.45 tok/s` (268.1 ms) | NPU fixed-512 overcompute (`175.5 ms`, 65.5%) | `mlp` + SwiGLU (`117.8 ms` incl. NPU) | `rda_core` (`28.7 ms`) |
+| Prefill `L = 512` | `278.12 tok/s` (1840.9 ms) | `mla_attn` CPU O(L²) (`557.3 ms`, 30.3%) | `rda_core` CPU WY (`427.7 ms`, 23.2%) | `ple_gate` (`289.4 ms`) + CPU SwiGLU (~`190 ms`) |
+| Prefill `L = 4096` | `133.61 tok/s` (30655.4 ms) | **`mla_attn` CPU O(L²)** (`21187.4 ms`, **69.1%**) | `rda_core` (`3103.5 ms`, 10.1%) | `mlp` (`2332.9 ms`) + `ple_gate` (`2086.3 ms`) |
+| Decode `M = 1` (`@512`) | `23.57 tok/s` (42.4 ms/tok) | CPU `mlp` GEMV (`38.9%`) | CPU `lm_head` `Q8_NPU` (`22.6%`) | CPU `rda_proj` + `mla_proj` (`22.1%`) |
+
+Target host environment verified for execution:
+- **Device:** AMD Ryzen AI 7 350 (`XDNA 2` / `npu2` / `aie2p`, 8 cores / 16 threads Zen 5, 64 GB RAM).
+- **Host Runtime:** FastFlowLM `v1.0.14` (`C:\Program Files\flm\flm.exe`, shipped signed `.xclbin` suite including `D3-Edge-NPU2\mm_rtm2_glu.xclbin`).
+- **Custom Bitstream Toolchain:** WSL2 `Ubuntu-24.04` (`uv` / `python3`) for `mlir-aie` (`amd/IRON`) + Peano (`llvm-aie` targeting `aie2p-none-unknown-elf`).
+
+---
+
+## 2. Two-Track Phase 3 Architecture
+
+Phase 3 splits cleanly into two sequential tracks so immediate XDNA 2 gains ship right away while custom `amd/IRON` bitstreams are compiled and validated individually.
+
+### 2.1 Track 3A — Immediate Signed-Xclbin + Algorithmic Prefill Acceleration (Zero Custom Compile Risk)
+
+1. **`mm_rtm2_glu.xclbin` (`dequant_mm_bfp16_rtm2_glu_512x512x512`, `D3-Edge-NPU2`):**
+   - **Parallel memtile Y join (`rtm2`):** Removes inter-column serialization stalls (~1.05–1.12x plain GEMM speedup, bit-identical to `mm.xclbin`).
+   - **Runtime row count (`rtm`, `m ∈ {16, 32, …, 128}`, covered `4·m` rows):** Replaces wasted fixed-512 padding on short prompts (`L = 28 → 64 rows`, `L = 128 → 128 rows`), cutting short-prompt NPU compute and H2D sync up to **8x**. Note memtile re-arm/restore sequence runs cleanly per reduced-row call when `(blocks * 512 - covered) >= 128`.
+   - **Fused MLP `SwiGLU` epilogue (`rtp_act = 3`):** Re-packs `mlp_gate_up` (`[gate | up]` → 64-row core pairs `[up_block | gate_block]` via `interleave_q4k_weights_glu`), computing `y = silu(gate) * up` directly inside AIE2p cores. Eliminates `~190 ms` CPU SwiGLU at `L = 512` (`~1,520 ms` at `L = 4096`) and halves MLP output D2H transfer bytes.
+
+2. **NPU-Expanded Unabsorbed Prefill MLA (`use_unabsorbed_mla = true` for `kv_len >= 64`):**
+   - Persistent context cache stays compact at **`[kv_len, 576]` BF16 latent (`6.75 KiB / token`)** (`checkpoint`/`restore` zero-copy semantics unchanged).
+   - Instead of computing high-dimensional `512 + 64 = 576` latent dot products + `W_UK`/`W_UV` per-head absorption on CPU (`O(L² × 576 + L × 576 × 128)` per head), Phase 3A expands the contiguous latent prefix **`[kv_len, 512]` via `lw.mla.kv_b_proj` `[8192, 512]` Q4_K on the NPU** (`~1–4 ms`), then executes **AVX-512 4-query shared-KV unabsorbed causal attention** at **`d_k = 192` (`k_nope[128] | k_pe[64]`)** and **`d_v = 128`**.
+   - Reduces `mla_attn` CPU FLOPs and KV cache traffic by **~3.4x** (`L = 512..4096`), immediately reclaiming the majority of the `21.19 s` `L = 4096` bottleneck without sacrificing long-context KV footprint.
+   - `M = 1` single-token decode retains the CPU matrix-absorption path (`W_UK`/`W_UV`) so interactive decode avoids `kv_b_proj` expansion overhead.
+
+---
+
+### 2.2 Track 3B — Custom `amd/IRON` (`mlir-aie`) + Peano Bitstreams (`WSL2 Ubuntu-24.04`)
+
+Track 3B compiles model-specific `.xclbin` kernels in WSL2 (`~/.venv-iron` with `mlir_aie` + pinned `llvm-aie` Peano targeting `aie2p`) and bundles them for Windows XRT execution alongside `flm.exe`. Every custom design parameterizes `num_columns = 8 | 4` for multi-XDNA-2 compatibility.
+
+1. **WSL2 `IRON` Toolchain Bring-Up:**
+   - Install `mlir_aie` + `llvm-aie` (`peano`) inside WSL2 `Ubuntu-24.04` (`uv` venv) and verify bitstream build smoke test against `refs/FastFlowLM/flm-dev-kit/FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512`.
+
+2. **Custom Kernel 1 — `raon_lm_head_q8.xclbin` & `raon_decode_q4k_gemv.xclbin` (Decode `M = 1`):**
+   - *Design check:* Shipped `Gemma4-E2B\lm_head.xclbin` cannot be reused because it targets `Q4_1` weights and bakes Gemma-4's `30.0 * tanh(x / 30)` logit softcap inside the kernel.
+   - Derive **`raon_lm_head_q8.xclbin`** from `refs/FastFlowLM/flm-dev-kit/FLM_Xclbin/Qwen3_5/lm_head_npu_bin` with baked `D = 1536` (`vocab_padded = 262144` or chunked `split_apps`) and `Q8_NPU` (`5/8` byte layout matching Raon's `lm_head` tensor), targeting `lm_head` latency (`307 ms / 32 tok` → **`< 90 ms`**).
+   - Pair with `Q4_K` `M = 1..8` `dequant_gemv` for `mlp` + `rda_proj` + `mla_proj` to push interactive decode from `23.57 tok/s` toward **35–45+ tok/s**.
+
+3. **Custom Kernel 2 — `raon_mla_prefill.xclbin` (Long-Context Prefill Attention):**
+   - Derive from `FLM_Xclbin/Qwen3_5/gated_attention_prefill` / `Gemma4/attention_DH_256_prefill` (`aie2p` Flash-Attention2 tiling, causal masking, online softmax, `lc = 16`–`32` query blocks):
+     - Specialize for Raon-1-nano MLA unabsorbed head dimensions **`DH_QK = 192`** (`k_nope[128] + k_pe[64]`), **`DH_V = 128`**, MHA `GQA = 1:1` (`32` heads).
+     - Keeps `mla_attn` on XDNA 2 AIE2p cores at **`~40 TFLOPS` effective**, targeting `L = 4096` `mla_attn` `< 500 ms` and **`500+ tok/s` prefill at 4K**.
+
+4. **Custom Kernel 3 — `raon_rda_wy_prefill.xclbin` (`RDA_prefill.xclbin`, 32-Tile WY Vector-Decay):**
+   - Derive from `FLM_Xclbin/Qwen3_5/gate_delta_net_prefill` (`C = 16` WY recurrence).
+   - Map `16` RDA heads across 32 tiles (`2` tiles/head, or `4`-column fallback), executing `ShortConv1d` + L2-norm + vector-decay WY solve (`S` resident in L1 `64 KiB/head`), targeting `L = 512` `rda_core` `< 80 ms`.
+
+5. **Custom Kernel 4 — `raon_prefill.switches` (`aie2p-launchlib` Control-Packet Switching):**
+   - Combine `mm_rtm2_glu`, `raon_mla_prefill`, and `raon_rda_wy_prefill` apps inside a single XRT `hw_context` so inter-stage NPU switches cost `~0.1 ms` instead of `~2.5 ms`.
+
+---
+
+## 3. Verification & Exit Criteria
+
+### Phase 3A Exit Criteria
+- Direct NPU vs CPU unit parity (`M = 28, 128, 512`):
+  - Plain RTM GEMMs (`mm_rtm2_glu.xclbin`) `cos >= 0.995` across reduced-row (`m = 16, 32`) and full (`m = 128`) dispatches.
+  - Fused `linear_q4k_swiglu` (`mlp_gate_up`) vs CPU `linear_q4k + SwiGLU` `cos >= 0.995`.
+- Unabsorbed vs Absorbed MLA parity (`L = 128`, `L = 512`, CPU oracle): `cos >= 0.995`, identical greedy `top1`.
+- End-to-end NPU (`mm_rtm2_glu.xclbin`) suite (`raon_core_test.exe --npu ... --bench`):
+  - `top1 = 171038` matching Python BF16 oracle, `checkpoint()`/`restore()` bit-exact, `309+` consecutive NPU launches with 0 timeouts, measurable speedups across `L = 28..4096`, and live `flm.exe serve` (`--ctx-len 8192`) green.
+
+### Phase 3B Exit Criteria
+- Native WSL2 `mlir-aie` + Peano compilation produces verified `aie2p` `.xclbin` binaries under Windows XRT.
+- `1000+` consecutive multi-context/switch launches with zero Shim DMA queue leaks or ERT hangs.
+- Long-context prefill `L = 4096 >= 400–500 tok/s`, decode `M = 1 >= 35–45 tok/s`, and `32K–262K` context memory budget validation.
+
+---
+
+## 4. Phase 3A Measured Results (Ryzen AI 7 350 XDNA 2, `mm_rtm2_glu.xclbin`)
+
+### 4.1 Direct Unit Parity (`M = 28, 128, 512`, `dispatches = 30`)
+
+| Kernel Mode / Projection | `M = 28` Cos (NPU vs CPU) | `M = 128` Cos (NPU vs CPU) | `M = 512` Cos (NPU vs CPU) |
+|---|---:|---:|---:|
+| Plain RTM `ple_emb_proj (6144x1536)` | 0.999937 (`0.46 ms vs 5.26 ms`) | 0.999935 (`0.59 ms vs 18.43 ms`) | 0.999934 (`1.40 ms vs 69.64 ms`) |
+| Plain RTM `layer0.rda.qkvgf_a (8320x1536)` | 0.999938 (`0.57 ms vs 6.28 ms`) | 0.999936 (`0.76 ms vs 22.76 ms`) | 0.999937 (`1.99 ms vs 89.58 ms`) |
+| Plain RTM `layer3.mla.q_b (6144x512)` | 0.999940 (`0.32 ms vs 1.23 ms`) | 0.999939 (`0.42 ms vs 5.84 ms`) | 0.999939 (`0.88 ms vs 21.53 ms`) |
+| Plain RTM `layer0.mlp.gate_up (12288x1536)` | 0.999940 (`0.74 ms vs 8.01 ms`) | 0.999939 (`1.06 ms vs 33.36 ms`) | 0.999939 (`2.42 ms vs 133.33 ms`) |
+| **Fused SwiGLU `layer0.mlp.gate_up`** | **0.999800** (`0.74 ms vs 8.20 ms`) | **0.999799** (`0.94 ms vs 36.42 ms`) | **0.999797** (`2.24 ms vs 166.63 ms`) |
+
+- CPU Unabsorbed vs Absorbed MLA parity:
+  - `L = 128`: `top1 = 48920 == 48920`, `cos = 0.999188`
+  - `L = 512`: `top1 = 626 == 626`, `cos = 0.999370`
+- End-to-End NPU parity: `top1 = 171038 == oracle`, `checkpoint()`/`restore()` bit-exact PASS, `prefill(27)+forward(1)` `cos = 0.998164`, **309 consecutive launches** stress test PASS (`cpu_fb = 0`).
+
+### 4.2 Prefill & Live Server Speedups (Phase 2.5 NPU vs Phase 3A NPU)
+
+| Benchmark | Phase 2.5 NPU (`mm.xclbin`) | Phase 3A NPU (`mm_rtm2_glu.xclbin`) | Phase 3A Speedup vs 2.5 | Major Component Wins (`mla_attn`, `mlp`, `ert`) |
+|---|---:|---:|---:|---|
+| Prefill `L = 28` | `104.45 tok/s` (268.1 ms) | **`219.10 tok/s`** (127.8 ms) | **2.10x** | `ert`: `163.3 -> 49.4 ms`, `mlp`: `117.8 -> 29.3 ms` |
+| Prefill `L = 128` | `242.56 tok/s` (527.7 ms) | **`356.50 tok/s`** (359.0 ms) | **1.47x** | `mlp`: `156.1 -> 46.9 ms`, `mla_attn`: `60.7 -> 22.0 ms` |
+| Prefill `L = 512` | `278.12 tok/s` (1840.9 ms) | **`436.62 tok/s`** (1172.6 ms) | **1.57x** | `mla_attn`: `557.3 -> 147.7 ms` (**3.77x**), `mlp`: `294.9 -> 85.4 ms` (**3.45x**) |
+| Prefill `L = 2048` | `182.02 tok/s` (11251.6 ms) | **`334.91 tok/s`** (6115.2 ms) | **1.84x** | `mla_attn`: `6311.8 -> 1916.4 ms` (**3.29x**), `mlp`: `1171.9 -> 352.5 ms` |
+| Prefill `L = 4096` | `133.61 tok/s` (30655.4 ms) | **`268.86 tok/s`** (15234.5 ms) | **2.01x** | `mla_attn`: `21187.4 -> 7194.9 ms` (**2.94x**), `mlp`: `2332.9 -> 700.1 ms` |
+| Live `flm.exe serve` (`short_ko`, `27 tok`) | `91.59 tok/s` (0.295 s) | **`167.24 tok/s`** (0.161 s) | **1.83x** | Decode `22.85 tok/s` (`22 tok`) |
+| Live `flm.exe serve` (`long_200plus`, `430 tok`) | `291.84 tok/s` (1.473 s) | **`503.76 tok/s`** (0.854 s) | **1.73x** | Decode `19.29 tok/s` (`24 tok`), `--ctx-len 8192` |
+| Decode `32 tok @ ctx=512` (`M=1`) | `23.57 tok/s` | `18.40 tok/s` (CPU fallback) | — | Confirms Track 3B Kernel 1 (`raon_lm_head_q8` + `gemv`) priority |
+
+### 4.3 Updated Remaining Bottlenecks Entering Track 3B
+
+After Phase 3A, NPU linear GEMMs at `L = 512` (`161.6 ms`, 13.8%) and `L = 4096` (`1,513.5 ms`, 9.9%) remain fast, leaving three clear Track 3B targets:
+1. **`mla_attn` (`L = 4096`: `7,194.9 ms`, 47.2%)** → Custom `raon_mla_prefill.xclbin` (`DH_QK=192`, `DH_V=128`).
+2. **`rda_core` (`L = 512`: `408.9 ms`, 34.9% / `L = 4096`: `3,255.3 ms`, 21.4%)** → Custom `raon_rda_wy_prefill.xclbin`.
+3. **`ple_gate` (`L = 512`: `279.3 ms`, 23.8% / `L = 4096`: `2,222.6 ms`, 14.6%) + `M = 1` Decode (`18.4–22.9 tok/s`)** → Custom `raon_lm_head_q8.xclbin` + `Q4_K` GEMV + `mhc`/`ple` fusion.

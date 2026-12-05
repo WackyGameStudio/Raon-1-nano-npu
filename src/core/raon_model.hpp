@@ -69,6 +69,10 @@ public:
     void set_use_wy_rda(bool enable) noexcept { use_wy_rda_ = enable; }
     bool use_wy_rda() const noexcept { return use_wy_rda_; }
 
+    /// Toggle NPU-expanded unabsorbed MLA attention during prefill when kv_len >= 64 (default true).
+    void set_use_unabsorbed_mla(bool enable) noexcept { use_unabsorbed_mla_ = enable; }
+    bool use_unabsorbed_mla() const noexcept { return use_unabsorbed_mla_; }
+
     struct RaonProfileStats {
         size_t last_tokens = 0;
         double total_ms = 0.0;
@@ -269,6 +273,16 @@ private:
         size_t g_offset,
         bf16_t* mla_ctx_batch);
 
+    void run_mla_unabsorbed_batch(
+        size_t layer_idx,
+        size_t ctx_start,
+        size_t T,
+        const bf16_t* mla_q_batch,
+        const bf16_t* mla_in_batch,
+        size_t mla_in_dim,
+        size_t g_offset,
+        bf16_t* mla_ctx_batch);
+
     void run_ple_gate_batch(
         size_t layer_idx,
         size_t T,
@@ -350,6 +364,7 @@ private:
     std::vector<bf16_t> ple_delta_bf16_buf_;
 
     bool use_wy_rda_ = true;
+    bool use_unabsorbed_mla_ = true;
     bool profiling_ = false;
     RaonProfileStats profile_{};
 };

@@ -44,6 +44,17 @@ public:
     virtual void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) = 0;
 
+    /// Optional hook to pre-pack fused Gate+Up SwiGLU Q4_K weights for NPU.
+    virtual void prepare_q4k_swiglu_weight(const Q4KView& w) { prepare_q4k_weight(w); }
+
+    /// True if fused Q4_K Gate+Up SwiGLU (`y = silu(gate) * up`) is hardware-accelerated.
+    virtual bool supports_fused_swiglu() const noexcept { return false; }
+
+    /// Fused Gate+Up Q4_K projection + SwiGLU:
+    /// w holds [gate (rows/2); up (rows/2)], writes y[M, rows/2] in BF16.
+    virtual void linear_q4k_swiglu(
+        const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens);
+
     /// y[M, N] = x[M, K] @ W[N, K]^T, rounded to BF16.
     virtual void linear_q8_npu(
         const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) = 0;

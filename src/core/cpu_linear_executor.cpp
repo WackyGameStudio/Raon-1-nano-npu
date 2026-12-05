@@ -211,6 +211,22 @@ void CpuAvx512LinearExecutor::linear_q4k(
     });
 }
 
+void ILinearExecutor::linear_q4k_swiglu(
+    const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) {
+    const size_t half = w.rows / 2;
+    std::vector<bf16_t> gu(m_tokens * w.rows);
+    linear_q4k(x, w, gu.data(), m_tokens);
+    for (size_t t = 0; t < m_tokens; ++t) {
+        const bf16_t* gt = gu.data() + t * w.rows;
+        bf16_t* yt = y + t * half;
+        for (size_t i = 0; i < half; ++i) {
+            const float g = silu_f32(bf16_to_f32(gt[i]));
+            const float u = bf16_to_f32(gt[half + i]);
+            yt[i] = f32_to_bf16_rne(g * u);
+        }
+    }
+}
+
 void CpuAvx512LinearExecutor::linear_q8_npu(
     const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) {
     std::vector<float> x_f32(m_tokens * w.cols);
