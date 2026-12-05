@@ -104,7 +104,17 @@
 
 ## 빠른 시작 (빌드 및 실행 가이드)
 
-### 1. 사전 준비
+### 0. 사전 빌드 릴리즈로 바로 실행 (컴파일 불필요)
+Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드 없이 GitHub Releases 번들로 바로 실행할 수 있습니다.
+
+1. GitHub Releases에서 **`raon1-nano-npu-v2.0.0-win-x64-npu2.zip`** 다운로드 후 압축 해제
+2. [KRAFTON/Raon-1-nano](https://huggingface.co/KRAFTON/Raon-1-nano) 모델을 아래 변환 스크립트(`convert_q4nx.py`)로 `<FLM_HOME>\models\Raon-1-nano-NPU2`에 준비 (`model.q4nx`, `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`)
+3. 압축 해제한 폴더에서 런처 실행:
+   ```powershell
+   .\run_server.ps1 -GameMode -ModelHome <FLM_HOME> -CtxLen 65536
+   ```
+
+### 1. 소스 빌드 사전 준비
 - **OS / 런타임:** Windows 11, AMD XDNA 2 NPU 드라이버, **FastFlowLM `v1.0.14+`** (`flm.exe`)
 - **빌드 도구:** Visual Studio Build Tools (MSVC, `/arch:AVX512`), `cmake >= 3.22`, `ninja`, Rust 툴체인(`tokenizers-cpp` 빌드용)
 - **참조 의존성 (`refs/`, git 미포함):**
@@ -208,7 +218,7 @@ Raon-1-nano-npu/
 │   ├── raon_lm_head_q8/                   #   단독 Q8_NPU 259K lm_head GEMV 커널
 │   ├── raon_decode_gemv/                  #   통합 디코드 (Q4_K GEMV + 체인 MLP + lm_head)
 │   └── raon_mla_prefill/                  #   Raon 전용 Unabsorbed MLA FlashAttention
-├── scripts/                               # Q4NX 변환·오라클 덤프·검증 스크립트
+├── scripts/                               # Q4NX 변환·오라클 덤프·검증·릴리즈/런처(`run_server.ps1`, `package_release.ps1`)
 ├── tests/
 │   └── test_raon_core.cpp                 # C++ 정합성·체크포인트·스트레스·벤치마크 스위트
 └── docs/
