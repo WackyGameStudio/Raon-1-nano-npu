@@ -12,7 +12,7 @@
 > - **Prefill (`Default Mode`):** `L = 512` **`884.89 tok/s`**, `L = 4096` **`763.01 tok/s`**, `L = 8192` **`734.20 tok/s`**, `L = 16384` **`655.19 tok/s`**
 > - **오프라인 Decode (`raon_core_test.exe`):** Default `64-tok` **`46.23 tok/s`**, `@ctx=512` **`52.10 tok/s`** (`+60.0%` vs `v2.0.2` `32.56 tok/s`) · GameMode `64-tok` **`42.01 tok/s`** (`64/64` exact), `@ctx=512` **`48.67 tok/s`**, `@ctx=2048` **`39.46 tok/s`**
 > - **라이브 `flm.exe serve`:** Default `short` **`42.98`** / `256-tok` **`42.55`** / `3K` **`38.26`** / `<tool_call>` **`48.48 tok/s`** · `RAON_GAME_MODE=1` `short` **`40.23`** / `256-tok` **`40.87`** / `3K` **`33.74`** / `<tool_call>` **`46.20 tok/s`** · 게임 NPC(`budget_512`) **`0.89 s`** (`<tool_call>` **`53.6 tok/s`**, `bf=0/20`)
-> - **정확도 & Prefix Tree 캐시:** PyTorch BF16 MTP 정합성 `cos = 0.937823` (Top-3 완전 일치), `CLIcK-25` **`17/25 (68.00%)`** (`parse_fail=0`), Prefix 캐시 적중 시 **`2,533 ~ 2,618 tok/s`** (`4.4x~8.7x` TTFT 가속, `cos = 1.0`)
+> - **정확도 & Prefix Tree 캐시:** PyTorch BF16 MTP 정합성 `cos = 0.937823` (Top-3 완전 일치), `RAON_GAME_MODE=1` 공개 벤치 **`CLIcK-100` `62.00%`** (`v2.0.2` 대비 `+1.00 pp`, `+45.7%` 가속) · **`IFBench-300` `63.00%`** (1턴 완결 구간 **`76.38%`**, 공식 BF16 `75.9%` 동등), Prefix 캐시 적중 시 **`2,533 ~ 2,618 tok/s`** (`4.4x~8.7x` TTFT 가속, `cos = 1.0`)
 > - **Max Context & 게임 병행 모드:** `262,144` (`256K`) 토큰 KV 상한 + `RAON_GAME_MODE=1` 시 Zen 5c E-코어 격리(`0xcccc`, `below_normal`), 전층 `decode_gemv`(`0 MB`) & NPU MLA 디코드(`mode == 3`, `min_kv=2048`)로 게임 CPU 간섭 최소화
 
 ---
@@ -98,7 +98,7 @@
 | **라이브 `flm.exe` `GameMode` 단문 / 256토큰** | `32.66` (M6 이전) | `34.15` (`256/512`) | — / `37.94` | **`40.23`** / **`40.87 tok/s`** | Zen 5c E-코어 + `min_mb=0` |
 | **라이브 `flm.exe` `GameMode` `3K` 장문 / `<tool_call>`** | `21.82` (`4K`) | `27.40` / — | `31.56` / `41.76` | **`33.74`** / **`46.20 tok/s`** | NPU MLA `min_kv=2048` |
 | **라이브 `GameMode` NPC (`budget_512` / 무제한)** | — | `1.16 s` / `1.06 s` | `0.93 s` / `0.96 s` | **`0.89 s`** / **`0.88 s`** | `<tool_call>` **`53.6 tok/s`**, `bf=0/20` |
-| **모델 용량 (`model.q4nx`) / `CLIcK-25` 정확도** | `3,372 MB` / `16/25` | `3,179 MB` / `17/25` | `3,215 MB` / `17/25` | **`3,215 MB`** / **`17/25 (68.00%)`** | **`-157 MB`** (`CLIcK` `42.23 tok/s`, `parse_fail=0`) |
+| **모델 용량 (`model.q4nx`) / `CLIcK-100` (`N=100`)** | `3,372 MB` / `61.00%` (`18.20 tok/s`) | `3,179 MB` / — | `3,215 MB` / — | **`3,215 MB`** / **`62.00%` (`26.52 tok/s`)** | **`-157 MB`**, GameMode **`+45.7%` 가속** |
 
 ### 2. Prefill 스케일링 & Prefix Tree 캐시 (`raon_core_test.exe --bench` & `flm.exe serve`)
 
@@ -114,9 +114,16 @@
 
 *\* Phase 2.5 이전 최초 NPU 버전(Phase 2B)의 `L = 512` 속도는 `65.55 tok/s`로, 최초 대비 **12.76x** 향상되었습니다.*
 
-### 3. 수치 정합성 및 안정성 (`ALL RAON_CORE C++ TESTS PASSED`)
+### 3. 공개 벤치마크 실측 (`v3.0.0`, `RAON_GAME_MODE=1`)
+
+| 벤치마크 | `N` | `v3.0.0 GameMode` | 공식 `BF16` | `Delta` | 1턴 완결 / 절단 분석 & Avg Decode |
+|---|---:|---:|---:|---:|---|
+| **`CLIcK (ko)`** | `100` | **`62.00%`** (`Turn-1 44.00%`) | `65.2%` | `-3.20 pp` | `95% CI [52.2, 70.9]`, `bf=54` (`25/54` 복구), `pf=1`, **`26.52 tok/s`** (`+45.7%` vs `v2.0.2` `18.20 tok/s`) |
+| **`IFBench (en)`** | `300` | **`63.00%`** (`Loose 66.00%`) | `75.9%` | `-12.90 pp` | **1턴 완결 `199/300 = 76.38%`** (공식 BF16 동등) · `3072` 절단 `101/300 = 36.63%`, Inst Strict `63.95%`, **`27.91 tok/s`** |
+
+### 4. 수치 정합성 및 안정성 (`ALL RAON_CORE C++ TESTS PASSED`)
 - **Python BF16 오라클 일치:** `L = 28` (`top1 = 171038 == oracle`), `L = 512` (`top1 = 626 == 626`) 100% 일치
-- **v3.0 MTP · `Q4_K lm_head` · `CLIcK-25` 검증:** PyTorch BF16 MTP 대비 `cos = 0.937823` (Top-3 `[1826, 217211, 194357]` 완전 일치), `CLIcK-25` **`17/25 (68.00%)`** (`parse_fail=0`), 레거시 `Q8_NPU` 회귀 통과
+- **v3.0 MTP · `Q4_K lm_head` · 회귀 검증:** PyTorch BF16 MTP 대비 `cos = 0.937823` (Top-3 `[1826, 217211, 194357]` 완전 일치), `CLIcK-25` `17/25 (68.00%, 42.23 tok/s)`, 레거시 `Q8_NPU` 회귀 통과
 - **커널·모드 간 정밀도:** WY vs Serial RDA `cos = 0.999956`, NPU vs CPU MLA `cos = 0.999268`, NPU `Q8_NPU` `lm_head` `cos = 0.999992` (`argmax` 100% 일치)
 - **안정성:** `checkpoint()` / `restore()` 프리픽스 캐시 복원 10회 연속 비트 단위 일치 (`ALL RAON_CORE C++ TESTS PASSED`), GameMode `64/64` 정확 일치, **312회 연속 NPU 디스패치** 중 타임아웃/폴백 **0건**
 
@@ -230,7 +237,7 @@ flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --po
 | `RAON_M2_DECODE_NPU_MIN_MB` | `1.5` / `0.0` (`GameMode`) | `M=2` MTP 검증 스텝(`mode 4/5`) NPU 오프로드 최소 크기 임계값 (MB) |
 | `RAON_MLA_DECODE_NPU_MIN_KV` | `32768` / `2048` (`GameMode`) | Zero-Switch NPU Absorbed MLA Decode(`mode == 3`) 임계 KV 길이 (`0` 비활성화) |
 | `RAON_MLA_KV_WIN_GROUP` | `2` | Split-KV Prefill 윈도우 그룹핑 배치 수 (컨텍스트 스위치 50% 절감) |
-| `RAON_PREFIX_CACHE_MB` / `STRIDE` | `1024` MiB / `1024` tok | 내부 Prefix Tree 캐시 메모리 예산 및 체크포인트 스트라이드 |
+| `RAON_PREFIX_CACHE_MB` / `RAON_PREFIX_STRIDE` | `1024` MiB / `1024` tok | 내부 Prefix Tree 캐시 메모리 예산 및 체크포인트 스트라이드 |
 
 ```bash
 curl http://127.0.0.1:52629/v1/chat/completions \

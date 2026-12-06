@@ -489,7 +489,9 @@ def score_ifbench(
 
 
 def write_summary_and_report(
-    out_dir: Path, bench_summaries: dict[str, dict[str, Any]]
+    out_dir: Path,
+    bench_summaries: dict[str, dict[str, Any]],
+    title: str = "Raon-1-nano NPU (Q4NX v3.0.0) Local Benchmark Report",
 ) -> None:
     summary_path = out_dir / "summary.json"
     merged: dict[str, Any] = {}
@@ -504,7 +506,7 @@ def write_summary_and_report(
     )
 
     lines = [
-        "# Raon-1-nano NPU (Q4NX v2.0.2) Local Benchmark Report",
+        f"# {title}",
         "",
         "| Benchmark | N | Q4NX NPU (Budget-Forced) | Turn-1 Strict | Official BF16 | Delta (pp) | 95% Wilson CI | Parse Fail | Budget Forced | Avg Decode (tok/s) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -801,7 +803,7 @@ def run_benchmark(
             flush=True,
         )
 
-    write_summary_and_report(out_dir, {bench_key: summary})
+    write_summary_and_report(out_dir, {bench_key: summary}, title=args.report_title)
     return summary
 
 
@@ -828,6 +830,10 @@ def main() -> int:
     parser.add_argument("--knowledge-temp", type=float, default=0.1)
     parser.add_argument("--knowledge-presence-penalty", type=float, default=1.5)
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/eval_v202"))
+    parser.add_argument(
+        "--report-title",
+        default="Raon-1-nano NPU (Q4NX v3.0.0) Local Benchmark Report",
+    )
     parser.add_argument("--ifbench-repo", type=Path, default=Path("refs/IFBench"))
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--dry-run", action="store_true")

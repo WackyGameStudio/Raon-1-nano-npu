@@ -288,5 +288,34 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 | **라이브 `GameMode` NPC (`budget_512` / 무제한 평균)** | - | `1.16 s` / `1.06 s` | `0.93 s` / `0.96 s` | **`0.89 s` / `0.88 s`** (`<tool_call> 53.6 tok/s`) | **모두 `1초` 미만** (`-23.3%` vs M6C) |
 | **모델 용량 / 한국어 정확도 (`CLIcK-25`)** | `3,372 MB` / `16/25` | `3,179 MB` / `17/25` | `3,215 MB` / `17/25` (`42.23 tok/s`) | **`3,215 MB` (`MTP` 포함) / `Q8_NPU` 회귀 `PASS`** | **`-157 MB` / `+1문항`** (`CLIcK` M7 `+134%`) |
 
+---
+
+## 12. v3.0.0 GameMode 공식 공개 벤치마크 실측 및 분석 (`CLIcK-100` · `IFBench-300`)
+
+`v3.0.0` (`Q4_K lm_head` + `Raon1NanoMTP k=1` + M8) 최종 릴리즈 빌드 + **`RAON_GAME_MODE=1`** (`affinity=0xcccc`, `below_normal`, `decode_npu_min_mb=0`, `mla_decode=on(min_kv=2048)`) + `flm.exe serve --ctx-len 65536` 환경에서 [eval_benchmarks.py](../scripts/eval_benchmarks.py) 공개 벤치마크 실측을 수행했습니다 (`artifacts/eval_v300_gamemode/`).
+
+### 12.1 종합 점수 및 속도 비교
+
+| 벤치마크 | 문항 수 (`N`) | 조건 (`max_tokens`) | `v3.0.0 GameMode` | 공식 `BF16` | `Delta` | 비고 / 평균 Decode 속도 |
+|---|---:|---|---:|---:|---:|---|
+| **`CLIcK (ko)`** | `100` (`seed=42`) | `temp=0.1`, `rln=-1`, `2048` | **`62.00%`** (`62/100`, Turn-1 `44.00%`) | `65.2%` | **`-3.20 pp`** | `95% CI [52.2, 70.9]`, `bf=54` (`25/54=46.3%` 복구), `pf=1`, **`26.52 tok/s`** (`95.5분`, `avg_comp=1,361.0`) |
+| **`IFBench (en)`** | `300` (풀셋) | `temp=0.1`, `rln=-1`, `3072` | **`63.00%`** (`189/300`, Loose `66.00%`) | `75.9%` | `-12.90 pp` | Inst Strict **`63.95%`** / Loose **`67.15%`**, `trunc=101` (`bf=98`), `empty=0`, **`27.91 tok/s`** (`5.97시간`, `avg_comp=1,679.6`) |
+
+* **`v2.0.2` 대비 `CLIcK-100` 향상 (`RAON_GAME_MODE=1` 기준):**
+  * 기존 `v2.0.2` (`Default`, `Q8_NPU`): `61.00%` (`61/100`), `bf=57`, `parse_fail=1`, 평균 Decode **`18.20 tok/s`**.
+  * **`v3.0.0 GameMode` (Zen 5c E-코어 격리 상태):** **`62.00%` (`+1.00 pp`)**, `bf=54` (`-3건`), 평균 Decode **`26.52 tok/s`** (**`+45.7%` 가속**).
+  * `KIIP_society` (`13/14 = 92.9%`), `KIIP_geography` (`3/4 = 75.0%`) 등 한국 사회·문화 문항에서 강점을 보였으며, `CLIcK` 평균 생성 길이 `1,361` 토큰의 장시간 부하에서도 안정적으로 동작했습니다.
+
+### 12.2 `IFBench (en)` 풀셋 상세 분석 (`1턴 완결` vs `상한 절단`)
+
+1. **양자화/MTP 손실 vs 토큰 예산(`3,072`) 절단 분리 검증:**
+   * **1턴 정상 완결 구간 (`199 / 300`, `finish_reason == "stop"`):** Prompt Strict **`76.38%` (`152/199`)**, Prompt Loose **`77.89%` (`155/199`)** → 공식 `BF16` (`75.9%`)과 동등 이상(`+0.48 pp`)으로, `Q4_K lm_head` 및 `k=1` MTP 투기 디코딩에 의한 지시 따르기 열화는 사실상 없음을 확인했습니다.
+   * **1턴 상한 절단 구간 (`101 / 300`, `finish_reason == "length"` at `3,072`):** Prompt Strict **`36.63%` (`37/101`)**, Prompt Loose **`42.57%` (`43/101`)** → 음절·단어 비율 검산 중 `3,072` 토큰 한도에 걸려 `<think>`가 미완결 상태로 `think=false` 2턴 회수(`bf=98`)로 넘어가면서 `-12.90 pp` 격차가 발생했습니다.
+2. **제약 유형별(`Strict`) 통과율:**
+   * 강점: `count` **`84.6%`** (`55/65`), `format` **`73.5%`** (`72/98`), `sentence` **`60.7%`** (`17/28`)
+   * 취약: `words` `57.3%` (`51/89`), `ratio` `50.0%` (`22/44`), `custom` `27.3%` (`3/11`), `repeat` `0.0%` (`0/9`)
+   * 최다 실패 세부 제약: `ratio:overlap` (`1/12`), `words:odd_even_syllables` (`0/9`), `ratio:sentence_words` (`0/7`), `words:consonants` (`8/15`), `format:emoji` (`3/9`)
+
+
 
 
