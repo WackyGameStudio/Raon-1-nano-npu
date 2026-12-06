@@ -261,6 +261,20 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 .\demo\run_demo.ps1 -Scale 8k
 ```
 
+### 플레이 가능한 스토리형 RPG 데모 & AI 시스템 실험실 (`demo_rpg/`)
+
+기존 `demo/`를 유지한 상태에서, **3대 국가 · 6개 지역 · 7명 NPC**로 구성된 5막(`Act I~V`) 단일 메인 퀘스트와 3종 멀티 엔딩(`질서` · `그림자` · `균형`)을 **대륙 지도 → 지역 → NPC 설정 시트 → 자유 키보드 대화** 흐름으로 직접 플레이하고 4대 게임 AI 시스템(지식 격리/누수 감사, 국가 친화도 A/B 슬라이더, 관점 프레이밍 소문 전파, 백그라운드 `Zone Pre-Warm`)을 실험할 수 있는 스토리형 RPG 미니게임 **`demo_rpg/`**를 추가했습니다. 자세한 설계와 실기 검증 결과는 [08-playable-story-rpg-demo.md](docs/08-playable-story-rpg-demo.md)를 참고하세요.
+
+![에텔가드: 붉은 달의 7일 대륙 지도](docs/images/story-rpg-world-map.png)
+
+- **라이브 `v3.0.0 GameMode` SSE 실측 (`3.6K~3.7K` Sweet Spot):** `Zone Pre-Warm` **`4.0~5.4 s`**, 예열 후 엘라라 Act I 첫 턴 **`TTFT 0.777 ~ 0.844 s` · Decode `25.0 ~ 25.4 tok/s` · `LCP 3,706 tok`**
+- **지식 격리 & 진영 평판 제어:** 미해금 기밀 프라이밍 방지 적용으로 적대 친화도(`-50`) 유도 심문 시 금고 암호 누출 **`0건`**, 실시간 Blindspot 감사 **`격리 PASS`**, UTF-8 깨짐 **`0건`**
+
+```powershell
+# 스토리형 RPG 미니게임 & 시스템 실험실 원클릭 실행 (http://127.0.0.1:8090)
+.\demo_rpg\run_rpg.ps1
+```
+
 ---
 
 ## 저장소 구조 및 기술 문서
@@ -300,6 +314,11 @@ Raon-1-nano-npu/
 │   ├── run_stress_suite.py                #   6축 실전 스케일 자동 검증 스위트
 │   ├── server.py & static/index.html      #   2탭 RPG 플레이 & 대시보드 웹 UI
 │   └── run_demo.ps1                       #   GameMode FLM + 웹 데모 원클릭 런처
+├── demo_rpg/                              # 플레이 가능한 스토리형 RPG 미니게임 & 게임 AI 시스템 실험실
+│   ├── world_blueprint.py                 #   3국가·6지역·7NPC·5막 메인 퀘스트·3엔딩·관점 소문 규칙
+│   ├── story_engine.py                    #   4-Tier 컴파일러·Zone Pre-Warm·SSE·2단계 State Judge·누수 감사
+│   ├── server.py & static/                #   지도/지역/설정모달/SSE대화/시스템실험실 웹 UI 및 커스텀 아트워크
+│   └── run_rpg.ps1                        #   GameMode FLM + 스토리형 RPG 원클릭 런처
 ├── tests/
 │   └── test_raon_core.cpp                 # C++ 정합성·체크포인트·MTP·스트레스·벤치마크 스위트
 └── docs/
@@ -310,7 +329,8 @@ Raon-1-nano-npu/
     ├── 05-v2-max-context-game-plan.md     # v2 256K 컨텍스트 · 게임 모드 · Prefix 캐시 · M5C 결과
     ├── 06-v3-optimization-plan.md         # v3 Q4_K lm_head · M7 투명 MTP · M8 디코드 최적화 · 공개 벤치 기록
     ├── 07-game-rpg-demo-validation.md     # 실전 RPG 웹 데모 · 6축 검증 및 4대 이슈 개선 보고서
-    └── images/                            # 웹 데모 실측 스크린샷 3종
+    ├── 08-playable-story-rpg-demo.md      # 플레이 가능한 스토리형 RPG 미니게임 & AI 시스템 실험실 보고서
+    └── images/                            # 웹 데모 및 스토리 RPG 실측 스크린샷 6종
 ```
 
 ---
