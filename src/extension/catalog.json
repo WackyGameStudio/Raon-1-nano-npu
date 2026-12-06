@@ -29,18 +29,18 @@
           "parameter_size": "3.1B"
         },
         "file_url": "https://huggingface.co/api/models/WackyGameStudio/Raon-1-nano-NPU2/tree/main",
-        "size": 3384194374,
-        "footprint": 3.65,
+        "size": 3227485020,
+        "footprint": 3.51,
         "file_records": [
           {
             "path": "config.json",
-            "size": 1384,
-            "sha256": "a8df9cb8c0dc00a99697b5766aa828ccb8a00a748bde3b030d136929e8a806f3"
+            "size": 1454,
+            "sha256": "e2f2c7d08cffbd9d13cdbfab25fe588619305aaea19c2ae4c5633104becb0442"
           },
           {
             "path": "model.q4nx",
-            "size": 3371966920,
-            "sha256": "746d223dbf3818f38a030b3a1db2c4eb057a80cffcf0ed6c439e41700026ae53"
+            "size": 3215257496,
+            "sha256": "b84b2ac21c574fd4bc27febbec1bfd8ab1aef9312cb00860e2887ce5f9e5c7fc"
           },
           {
             "path": "tokenizer.json",

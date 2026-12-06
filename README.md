@@ -1,12 +1,13 @@
 # Raon-1-nano-npu
 
-`KRAFTON/Raon-1-nano` (`3.1B`) 모델을 AMD Ryzen AI **XDNA 2 (`npu2` / `aie2p`) NPU** 및 **FastFlowLM (`flm.exe`)** 환경에서 네이티브로 가속 실행하기 위한 **v2.0 하이브리드 추론 엔진**입니다.
+`KRAFTON/Raon-1-nano` (`3.1B`) 모델을 AMD Ryzen AI **XDNA 2 (`npu2` / `aie2p`) NPU** 및 **FastFlowLM (`flm.exe`)** 환경에서 네이티브로 가속 실행하기 위한 **v3.0 하이브리드 추론 엔진**입니다.
 
-> **v2.0 완성 상태 (`M5A`–`M5C`):** `flm.exe --model-extension` C ABI v1 플러그인(`raon_model_extension.dll`), 직접 설계·컴파일한 **커스텀 XDNA 2 `.xclbin` 커널**, **최대 262,144 (`256K`) 컨텍스트**, **Zen 5c E-코어 `RAON_GAME_MODE=1` 프로파일**, 그리고 **엔진 내부 멀티-엔티티 Prefix Tree 캐시**를 통합했습니다.
+> **v3.0 완성 상태 (`M6`–`M8`):** **`Q4_K` `lm_head`** + **`Raon1NanoMTP` (`k=1` 투명 투기 디코딩)** + **통합 `M=2` XDNA 2 커널(`mode 4/5`)** + **M8 디코드 최적화**를 통합해 모델 크기(`~2.99 GiB` / `3.22 GB`)를 줄이면서 디코드 속도를 대폭 끌어올렸습니다.
 > - **Prefill (`Default Mode`):** `L = 512` **`884.89 tok/s`**, `L = 4096` **`763.01 tok/s`**, `L = 8192` **`734.20 tok/s`**, `L = 16384` **`655.19 tok/s`**
-> - **Decode `M = 1`:** **`31.8 ~ 35.3 tok/s`** (`ctx=512`, 라이브 `flm.exe serve`: 단문 `35.30 tok/s`, 256토큰 `32.68 tok/s`), **`16.39 tok/s`** (`8,018` 장문 컨텍스트 / `RAON_GAME_MODE=1` + NPU MLA Decode)
-> - **멀티-엔티티 RPG Prefix Tree 캐시 (`flm.exe serve --ctx-len 65536`):** 공유 세계관/진영 프리픽스 적중 시 **`2,533 ~ 2,618 tok/s`** (**`4.4x~8.7x` TTFT 가속**, `cos = 1.0`)
-> - **Max Context & 게임 병행 모드:** `262,144` 토큰 KV 상한 지원 + `RAON_GAME_MODE=1` 시 Zen 5c E-코어 격리(`0xcccc`, `below_normal`), `decode_gemv` & NPU MLA 디코드(`mode == 3`, `min_kv=4096`)로 게임 CPU 부하 최소화
+> - **오프라인 Decode (`raon_core_test.exe`):** Default `64-tok` **`46.23 tok/s`** (`+40.1%` vs v2.0 `32.99 tok/s`), `@ctx=512` **`52.10 tok/s`** · GameMode `64-tok` **`42.01 tok/s`** (`64/64` exact), `@ctx=512` **`48.67 tok/s`**, `@ctx=2048` **`39.46 tok/s`**
+> - **라이브 `flm.exe serve`:** Default `short` **`42.98`** / `256-tok` **`42.55`** / `3K` **`38.26`** / `<tool_call>` **`48.48 tok/s`** · GameMode `short` **`40.23`** / `256-tok` **`40.87`** / `3K` **`33.74`** / `<tool_call>` **`46.20 tok/s`** · NPC `budget_512` **`0.89s`**, `<tool_call>` **`53.6 tok/s`**, `bf=0/20`
+> - **정확도 & Prefix Tree 캐시:** PyTorch BF16 MTP 정합성 `cos = 0.937823` (Top-3 완전 일치), `CLIcK-25` **`17/25 (68.00%)`** (`parse_fail=0`), Prefix 캐시 적중 시 **`2,533 ~ 2,618 tok/s`** (`cos = 1.0`)
+> - **Max Context & 게임 병행 모드:** `262,144` 토큰 KV 상한 지원 + `RAON_GAME_MODE=1` 시 Zen 5c E-코어 격리(`0xcccc`, `below_normal`), `0 MB` 전층 `decode_gemv` & NPU MLA 디코드(`mode == 3`, `min_kv=2048`)로 게임 CPU 부하 최소화
 
 ---
 
@@ -34,12 +35,12 @@
                    │
       ┌────────────┴────────────┐
       ▼                         ▼
-[Prefill (M >= 16)]       [Decode (M = 1)]
- • Q4_K 대형 GEMM /        • Q4_K GEMV + 체인 SwiGLU MLP
-   Fused SwiGLU MLP          + Q8_NPU lm_head (259,840 어휘)
+[Prefill (M >= 16)]       [Decode (M = 1 / M = 2 MTP)]
+ • Q4_K 대형 GEMM /        • M=1/M=2 Q4_K GEMV + 체인 SwiGLU MLP
+   Fused SwiGLU MLP          + Q4_K (기본) / Q8_NPU (레거시) lm_head
    ▶ mm_rtm2_glu.xclbin      ▶ raon_decode_gemv.xclbin (단일 컨텍스트)
- • Unabsorbed MLA          • Absorbed MLA (AVX-512)
-   ▶ raon_mla_prefill.xclbin  • RDA Step (AVX-512)
+ • Unabsorbed MLA          • Absorbed MLA (AVX-512 / mode 3 NPU)
+   ▶ raon_mla_prefill.xclbin  • RDA Step + 투명 k=1 MTP 검증 (AVX-512)
  • RDA Core (Zero-hsum 전치 WY, AVX-512)
 ```
 
@@ -47,7 +48,7 @@
 |---|---|---|
 | **NPU Prefill GEMM** | `mm_rtm2_glu.xclbin` (FLM 내장) | 동적 행 수(`rtm`) `Q4_K` 행렬곱 + NPU 내부 `SwiGLU` 융합(`mlp_gate_up`) |
 | **NPU Prefill MLA** | `raon_mla_prefill.xclbin` ([kernels/raon_mla_prefill](kernels/raon_mla_prefill/)) | 패딩 없는 Raon 전용 FlashAttention (`DH_QK=192`, `DH_V=128`, 32헤드), 4 CU |
-| **NPU Decode 통합** | `raon_decode_gemv.xclbin` ([kernels/raon_decode_gemv](kernels/raon_decode_gemv/)) | 단일 `hw_context` 내 `mode 0`(`Q4_K` GEMV) · `mode 1`(체인 Fused MLP) · `mode 2`(`Q8_NPU` `lm_head`) · `mode 3`(Zero-Switch Absorbed MLA Decode) 통합 |
+| **NPU Decode 통합** | `raon_decode_gemv.xclbin` ([kernels/raon_decode_gemv](kernels/raon_decode_gemv/)) | 단일 `hw_context` 내 `mode 0`(`M=1 Q4_K` GEMV) · `mode 1`(`M=1` 체인 MLP) · `mode 2`(`Q8_NPU` `lm_head`) · `mode 3`(Zero-Switch NPU MLA Decode) · `mode 4`(`M=2 Q4_K` GEMV) · `mode 5`(`M=2` 체인 MLP) 통합 |
 | **Prefix Tree 캐시 / 게임 스케줄러** | [prefix_cache.hpp](src/core/prefix_cache.hpp), [prefix_cache.cpp](src/core/prefix_cache.cpp), [thread_pool.hpp](src/core/thread_pool.hpp) | `flm.exe` 무수정 내부 Prefix Tree 캐시(LCP + `zero_copy_mla` + LRU), Zen 5c E-코어 격리 (`RAON_GAME_MODE=1`) |
 | **CPU AVX-512 호스트** | [avx512_math.hpp](src/core/avx512_math.hpp), [cpu_linear_executor.cpp](src/core/cpu_linear_executor.cpp), [raon_model.cpp](src/core/raon_model.cpp), [xrt_linear_executor.cpp](src/core/xrt_linear_executor.cpp) | 상태 전치(`S_T`) Zero-`hsum` WY RDA(`C=16`), 8-토큰 레지스터 블록 Q8/BF16 GEMM, L3 타일드 `mHC`/`PLE`, MLA 게이트 언팩 |
 
@@ -72,20 +73,26 @@
 | **Prefill `L = 8192` / `L = 16384`** | — | — | — | — | **`734.20`** / **`655.19 tok/s`** | Split-KV `G=2` |
 | **Decode `32tok @ctx=512`** | `23.57 tok/s` | `18.40 tok/s` | `30.04 tok/s` | `31.75 tok/s` | **`31.81 tok/s`** (23-tok **`32.99 tok/s`**) | **1.35x** |
 
+| **Decode `64tok` / `@ctx=512` (v3.0 MTP+M8)** | — | — | — | — | **`46.23`** / **`52.10 tok/s`** | v2.0 대비 **+40.1%** |
+| **GameMode Decode `64tok` / `@512` / `@2048`** | — | — | — | — | **`42.01`** / **`48.67`** / **`39.46 tok/s`** | E-코어 + NPU MLA |
+
 *\* Phase 2.5 이전 최초 NPU 버전(Phase 2B)의 `L = 512` 속도는 `65.55 tok/s`로, 최초 대비 **12.76x** 향상되었습니다.*
 
-### 2. 라이브 `flm.exe serve` 실측 (`--ctx-len 8192`)
+### 2. 라이브 `flm.exe serve` 실측 (`v3.0.0`, Default vs GameMode)
 
-| 시나리오 | 입력 → 출력 토큰 | Prefill 속도 (TTFT) | Decode 속도 |
-|---|---|---:|---:|
-| **`short_ko`** (한국어 단문) | `20 → 12 tok` | `143.58 tok/s` (`0.139 s`) | **`35.30 tok/s`** |
-| **`long_200plus`** (기술 설명 생성) | `33 → 256 tok` | `295.09 tok/s` (`0.112 s`) | **`32.68 tok/s`** |
-| **`long_prefill_600`** (장문 요약) | `735 → 60 tok` | **`750.31 tok/s`** (`0.980 s`) | **`30.53 tok/s`** |
+| 시나리오 / 모드 | Default Mode | `RAON_GAME_MODE=1` |
+|---|---|---:|
+| **`short` (한국어 단문)** | **`42.98 tok/s`** | **`40.23 tok/s`** |
+| **`256-tok` (긴 설명 생성)** | **`42.55 tok/s`** | **`40.87 tok/s`** |
+| **`3K` (장문 컨텍스트)** | **`38.26 tok/s`** | **`33.74 tok/s`** |
+| **`<tool_call>` (도구 호출)** | **`48.48 tok/s`** | **`46.20 tok/s`** |
+| **NPC 예산 벤치 (`budget_512`)** | **`0.89s`** (`<tool_call> 53.6 tok/s`, `bf=0/20`) | — |
 
 ### 3. 수치 정합성 및 안정성 (`ALL RAON_CORE C++ TESTS PASSED`)
 - **Python BF16 오라클 일치:** `L = 28` (`top1 = 171038 == oracle`), `L = 512` (`top1 = 626 == 626`) 100% 일치
-- **커널·모드 간 정밀도:** WY vs Serial RDA `cos = 0.999956`, NPU vs CPU MLA `cos = 0.999268`, 직접 NPU `Q8_NPU` `lm_head` `cos = 0.999992` (`argmax` 100% 일치)
-- **안정성:** `checkpoint()` / `restore()` 프리픽스 캐시 복원 10회 연속 비트 단위 일치 (`ALL RAON_CORE C++ TESTS PASSED`), **312회 연속 NPU 디스패치** 중 타임아웃/폴백 **0건**
+- **v3.0 MTP · `Q4_K lm_head` · `CLIcK-25` 검증:** PyTorch BF16 MTP 대비 `cos = 0.937823` (Top-3 `[1826, 217211, 194357]` 완전 일치), `CLIcK-25` **`17/25 (68.00%)`** (`parse_fail=0`), 레거시 `Q8_NPU` 회귀 통과
+- **커널·모드 간 정밀도:** WY vs Serial RDA `cos = 0.999956`, NPU vs CPU MLA `cos = 0.999268`, NPU `Q8_NPU` `lm_head` `cos = 0.999992` (`argmax` 100% 일치)
+- **안정성:** `checkpoint()` / `restore()` 프리픽스 캐시 복원 10회 연속 비트 단위 일치 (`ALL RAON_CORE C++ TESTS PASSED`), GameMode `64/64` 정확 일치, **312회 연속 NPU 디스패치** 중 타임아웃/폴백 **0건**
 
 ---
 
@@ -107,10 +114,10 @@
 ### 0. 사전 빌드 릴리즈로 바로 실행 (컴파일 · 가중치 변환 불필요)
 Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드나 가중치 변환 없이 바로 실행할 수 있습니다.
 
-1. GitHub Releases에서 **`raon1-nano-npu-v2.0.2-win-x64-npu2.zip`** 다운로드 후 압축 해제
+1. GitHub Releases에서 **`raon1-nano-npu-v3.0.0-win-x64-npu2.zip`** 다운로드 후 압축 해제
 2. 압축 해제한 폴더에서 [WackyGameStudio/Raon-1-nano-NPU2](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) 양자화 모델 다운로드 및 실행:
    ```powershell
-   # 1) Q4NX 모델 자동 다운로드 (최초 1회, 약 3.15 GiB)
+   # 1) Q4NX 모델 자동 다운로드 (최초 1회, 약 2.99 GiB / v3.0.0 MTP 포함)
    flm.exe --model-extension .\extension.json pull raon1-nano:3.1b
 
    # 2) OpenAI 호환 서버 실행 (-GameMode: 게임 병행 E-코어 격리 모드)
@@ -135,8 +142,8 @@ Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경
 > ```
 
 ```powershell
-# 1) Q4NX 변환 (예: artifacts\Raon-1-nano-NPU2 생성)
-python scripts\convert_q4nx.py --model-dir models\Raon-1-nano --out-dir artifacts\Raon-1-nano-NPU2
+# 1) Q4NX 변환 (v3.0 MTP 가중치 + Q4_K lm_head 포함, 예: artifacts\Raon-1-nano-NPU2 생성)
+python scripts\convert_q4nx.py --model-dir models\Raon-1-nano --out-dir artifacts\Raon-1-nano-NPU2 --include-mtp
 
 # 2) 양자화 무결성 및 토크나이저 검증
 python scripts\verify_q4nx.py --model-dir models\Raon-1-nano --q4nx-dir artifacts\Raon-1-nano-NPU2
@@ -186,8 +193,10 @@ flm.exe --model-extension build\bundle\extension.json serve raon1-nano:3.1b --po
 ```
 
 주요 런타임 환경변수:
-- `RAON_GAME_MODE=1`: Zen 5c E-코어(`0xcccc`) 격리 및 `below_normal` 우선순위, 모든 NPU `decode_gemv` 오프로드, `RAON_MLA_DECODE_NPU_MIN_KV=4096` 활성화
-- `RAON_MLA_DECODE_NPU_MIN_KV`: Zero-Switch NPU Absorbed MLA Decode(`mode == 3`) 임계 KV 길이 (기본 `32768`, `RAON_GAME_MODE=1`에서 `4096`, `0`으로 비활성화)
+- `RAON_MTP`: 투명 `k=1` MTP 투기 디코딩 제어 (기본 자동 활성화, `0`으로 비활성화)
+- `RAON_GAME_MODE=1`: Zen 5c E-코어(`0xcccc`) 격리 및 `below_normal` 우선순위, 전층 NPU `decode_gemv` 오프로드(`0 MB`), `RAON_MLA_DECODE_NPU_MIN_KV=2048` 활성화
+- `RAON_M2_DECODE_NPU_MIN_MB`: `M=2` MTP 검증 스텝용 NPU `decode_gemv`(`mode 4/5`) 오프로드 최소 크기 임계값 (기본 `1.5`, `GameMode=0`)
+- `RAON_MLA_DECODE_NPU_MIN_KV`: Zero-Switch NPU Absorbed MLA Decode(`mode == 3`) 임계 KV 길이 (기본 `32768`, `RAON_GAME_MODE=1`에서 `2048`, `0`으로 비활성화)
 - `RAON_MLA_KV_WIN_GROUP`: Split-KV Prefill 윈도우 그룹핑 배치 수 (기본 `2`, `mm_rtm2_glu <-> raon_mla_prefill` 컨텍스트 스위치 50% 절감)
 - `RAON_PREFIX_CACHE_MB` / `RAON_PREFIX_CACHE_STRIDE`: 내부 Prefix Tree 캐시 예산(기본 NPU `1024` MiB) 및 체크포인트 스트라이드(기본 `1024` 토큰)
 
@@ -237,18 +246,20 @@ Raon-1-nano-npu/
     ├── 02-architecture-and-roadmap.md     # 상세 설계 및 Phase 0~3 로드맵
     ├── 03-phase25-profiling-report.md     # Phase 2.5 단계별 프로파일링 분석
     ├── 04-phase3-custom-kernel-plan.md    # Phase 3 커스텀 커널 계획 및 M1~M4 실측 기록
-    └── 05-v2-max-context-game-plan.md     # v2 256K 컨텍스트 · 게임 모드 · Prefix 캐시 · M5C 결과
+    ├── 05-v2-max-context-game-plan.md     # v2 256K 컨텍스트 · 게임 모드 · Prefix 캐시 · M5C 결과
+    └── 06-v3-optimization-plan.md         # v3 Q4_K lm_head · M7 투명 MTP · M8 디코드 최적화 기록
 ```
 
 ---
 
-## v2 마일스톤 현황 (256K · 게임 병행 · Prefix 캐시)
+## v2 / v3 마일스톤 현황
 
-세부 설계와 M5A~M5C 전체 벤치마크는 [05-v2-max-context-game-plan.md](docs/05-v2-max-context-game-plan.md)에 기록되어 있습니다.
+세부 설계와 전체 벤치마크는 [05-v2-max-context-game-plan.md](docs/05-v2-max-context-game-plan.md) 및 [06-v3-optimization-plan.md](docs/06-v3-optimization-plan.md)에 기록되어 있습니다.
 
-1. **M5A (완료):** Split-KV 온라인 소프트맥스 `raon_mla_prefill`, Shared-KV L2-타일드 디코드, Absorbed Delta(긴 컨텍스트+짧은 추가 턴)로 `262,144` (`256K`) 컨텍스트 지원 완료.
-2. **M5B (완료):** `RAON_GAME_MODE=1` Zen 5c E-코어 격리 프로파일 + `raon_core` 내부 Prefix Tree 캐시(LCP + `zero_copy_mla` + LRU) 구현.
-3. **M5C (완료):** `raon_decode_gemv.xclbin` `mode == 3` Zero-Switch NPU Absorbed MLA Decode 융합, `G=2` Window-Grouped Split-KV Prefill, Windows XRT `decode_bo_y` 최소 16 KiB sync 기반 결정성 수정 및 `flm.exe serve --ctx-len 65536` E2E 검증 완료.
+1. **M5A–M5C (v2.0 완료):** Split-KV `raon_mla_prefill` `256K` 지원, `RAON_GAME_MODE=1` Zen 5c E-코어 격리, 내부 Prefix Tree 캐시, `mode == 3` Zero-Switch NPU MLA Decode.
+2. **M6A–M6C (v3.0 완료):** `Q4_K` `lm_head` 전환(`model.q4nx` `3,215.26 MB`), `Raon1NanoMTP` Q4NX 패키징(`--include-mtp`), `CLIcK-25` · NPC 예산 하네스 구축.
+3. **M7 (v3.0 완료):** 통합 `M=2` AIE2p IRON 커널(`mode 4/5`), `RaonModel::forward()` 투명 `k=1` MTP 투기 디코딩, Ping-Pong RDA shadow buffers (`cos=0.937823`, `CLIcK-25 68.00%`).
+4. **M8 (v3.0 완료):** `M=2` 임계값 분리(`1.5 MB`), `T<=4` 배리어 264개/cycle 제거, `W_UK`/`W_UV` NPU 공유, `argmax`/norm AVX-512 벡터화로 오프라인 `46.23 tok/s`, 라이브 `42.55~48.48 tok/s` 달성.
 
 ---
 

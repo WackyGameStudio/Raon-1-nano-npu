@@ -9,7 +9,7 @@ on:
       xclbin_tag:
         description: "Release tag to reuse prebuilt AIE2p .xclbin kernels from"
         required: false
-        default: "v2.0.0"
+        default: "v3.0.0"
         type: string
       version_label:
         description: "Archive version label for manual dispatch"
@@ -151,15 +151,30 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "${{ inputs.xclbin_tag }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.0.0" }
+          $isDefaultTag = [string]::IsNullOrWhiteSpace($tag)
+          if ($isDefaultTag) { $tag = "v3.0.0" }
 
-          # If a tag release lacks an asset yet, fall back to the latest published release.
+          # Wait briefly if the tag release exists or is being created with its asset upload.
           $hasTag = $false
-          try {
-            gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
-            if ($LASTEXITCODE -eq 0) { $hasTag = $true }
-          } catch {}
+          $maxAttempts = if ($tag -eq "v3.0.0") { 6 } else { 1 }
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+              gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $hasTag = $true
+                break
+              }
+            } catch {}
+            if ($attempt -lt $maxAttempts) {
+              Write-Host "Waiting 10s for release $tag (attempt $attempt/$maxAttempts)..."
+              Start-Sleep -Seconds 10
+            }
+          }
+
           if (-not $hasTag) {
+            if ($tag -eq "v3.0.0") {
+              throw "Release $tag not found; refusing to fall back to older v2.x xclbins without M=2 MTP support."
+            }
             $tag = gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q ".[0].tagName"
             if ([string]::IsNullOrWhiteSpace($tag)) {
               throw "No existing GitHub Release found to extract prebuilt xclbins from"
@@ -168,8 +183,19 @@ jobs:
 
           Write-Host "Downloading xclbins from release $tag"
           $dlDir = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP "xclbin_dl")
-          gh release download $tag --repo "${{ github.repository }}" --pattern "raon1-nano-npu-*-win-x64-npu2.zip" --dir $dlDir.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download release archive for $tag" }
+          $dlSuccess = $false
+          for ($attempt = 1; $attempt -le 6; $attempt++) {
+            gh release download $tag --repo "${{ github.repository }}" --pattern "raon1-nano-npu-*-win-x64-npu2.zip" --dir $dlDir.FullName --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $dlSuccess = $true
+              break
+            }
+            if ($attempt -lt 6) {
+              Write-Host "Retrying asset download for $tag in 10s ($attempt/6)..."
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $dlSuccess) { throw "Failed to download release archive for $tag" }
 
           $zipFile = Get-ChildItem $dlDir.FullName -Filter "*.zip" | Select-Object -First 1
           $extractDir = Join-Path $dlDir.FullName "extracted"
@@ -177,6 +203,10 @@ jobs:
           $dstXclbinDir = "build/bundle/xclbins"
           New-Item -ItemType Directory -Force -Path $dstXclbinDir | Out-Null
           Copy-Item -Path (Join-Path $extractDir "xclbins\*.xclbin") -Destination $dstXclbinDir -Force
+          $decodeXclbin = Get-Item (Join-Path $dstXclbinDir "raon_decode_gemv.xclbin")
+          if ($decodeXclbin.Length -lt 800000) {
+            throw "Unexpected raon_decode_gemv.xclbin size ($($decodeXclbin.Length) B < 800000 B); expected M7 M=2 bitstream."
+          }
           Get-ChildItem $dstXclbinDir | Select-Object Name, Length
 
       - name: Package release archive

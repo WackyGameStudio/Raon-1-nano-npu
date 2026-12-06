@@ -29,11 +29,13 @@ tags:
 
 # Raon-1-nano-NPU2 (Q4NX for FastFlowLM / AMD XDNA 2)
 
-Pre-quantized `Q4NX` checkpoint of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.1B`) packaged for **AMD Ryzen AI XDNA 2 (`npu2`)** via the `Raon-1-nano-npu` FastFlowLM extension.
+Pre-quantized `Q4NX` checkpoint (`v3.0.0`, `~2.99 GiB` / `3.22 GB`) of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.1B`) packaged for **AMD Ryzen AI XDNA 2 (`npu2`)** via the `Raon-1-nano-npu` FastFlowLM extension.
+
+> **v3.0.0 Highlights:** Uses `Q4_K` `lm_head` and bundles native `Raon1NanoMTP` (`k=1` transparent speculative decoding) weights, requiring **`Raon-1-nano-npu v3.0.0+`** (with the unified `M=2` `raon_decode_gemv.xclbin` kernel).
 
 ## One-Click Download & Serve (`flm.exe v1.0.14+`)
 
-1. Download the prebuilt Windows extension bundle from GitHub Releases (`raon1-nano-npu-v2.0.2-win-x64-npu2.zip`) and extract it.
+1. Download the prebuilt Windows extension bundle from GitHub Releases (`raon1-nano-npu-v3.0.0-win-x64-npu2.zip`) and extract it.
 2. Download weights via `flm`:
    ```powershell
    flm.exe --model-extension .\\extension.json pull raon1-nano:3.1b

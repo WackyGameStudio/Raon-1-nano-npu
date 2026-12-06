@@ -3,11 +3,11 @@
     Packages a ready-to-run prebuilt release zip of the Raon-1-nano XDNA 2 FLM extension bundle.
 
 .EXAMPLE
-    .\scripts\package_release.ps1 -Version v2.0.0
+    .\scripts\package_release.ps1 -Version v3.0.0
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v2.0.0",
+    [string]$Version = "v3.0.0",
     [string]$BundleDir = "",
     [string]$OutDir = ""
 )
