@@ -247,6 +247,22 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 
 ---
 
+## 실전 게임 NPC 샌드박스 데모 및 검증 (`4K ~ 12K`)
+
+`RAON_GAME_MODE=1` + `PrefixTreeCache`(`2048 MiB`, `Stride=512`) 기반 **3대 진영 · 6명 NPC · 시간순 장기기억(`4K`/`8K`/`12K`) · 백그라운드 소문 전파 · `<tool_call>` 상태 연동** 실전 RPG 검증 워크벤치를 `demo/`에 구현하고 실기 검증을 완료했습니다. 자세한 설계·스크린샷·이슈 분석은 [07-game-rpg-demo-validation.md](docs/07-game-rpg-demo-validation.md)를 참고하세요.
+
+![에텔가드 연대기 8K RPG 샌드박스 웹 UI](docs/images/rpg-demo-sandbox-8k.png)
+
+- **재방문 TTFT 가속 (`PrefixTreeCache`):** `4K` **`1.30 s` (`4.49x`)**, `8K` **`1.45 s` (`8.00x`)**, `12K` **`2.55 s` (`8.18x`)** (평균 Decode `4K 24.56` / `8K 19.53` / `12K 13.56 tok/s`)
+- **장기기억 · 기밀 격리 · 전투 응답:** `8K` & `12K` Early/Mid/Late 회상 **`100.0%` (`6/6`)**, 타 진영 기밀 누출 **`0/6 (0.0%)`**, Zone Pre-Warm 후 `think=false` 전투 콜아웃 **`1.26 ~ 2.40 s`**, 하이브리드 기억 압축 보존 **`100.0%` (`5/5`)**, UTF-8 깨짐 **`0건`**
+
+```powershell
+# 실전 RPG 웹 데모 원클릭 실행 (http://127.0.0.1:8080)
+.\demo\run_demo.ps1 -Scale 8k
+```
+
+---
+
 ## 저장소 구조 및 기술 문서
 
 ```text
@@ -278,6 +294,12 @@ Raon-1-nano-npu/
 ├── scripts/                               # Q4NX 변환(`convert_q4nx.py`), 정합/벤치(`eval_benchmarks.py`,
 │                                          # `eval_mtp_acceptance.py`, `npc_budget_bench.py`), 배포(`publish_hf_model.py`,
 │                                          # `run_server.ps1`, `package_release.ps1`)
+├── demo/                                  # 실전 4-Tier RPG 샌드박스 웹 데모 및 6축 스트레스 검증기
+│   ├── world_data.py                      #   3진영·6NPC 4K/8K/12K 장기기억 및 기밀·기억 프로브
+│   ├── engine.py                          #   Zone Pre-Warm·하이브리드 팩트 원장·<tool_call>·소문 오케스트레이터
+│   ├── run_stress_suite.py                #   6축 실전 스케일 자동 검증 스위트
+│   ├── server.py & static/index.html      #   2탭 RPG 플레이 & 대시보드 웹 UI
+│   └── run_demo.ps1                       #   GameMode FLM + 웹 데모 원클릭 런처
 ├── tests/
 │   └── test_raon_core.cpp                 # C++ 정합성·체크포인트·MTP·스트레스·벤치마크 스위트
 └── docs/
@@ -286,7 +308,9 @@ Raon-1-nano-npu/
     ├── 03-phase25-profiling-report.md     # Phase 2.5 단계별 프로파일링 분석
     ├── 04-phase3-custom-kernel-plan.md    # Phase 3 커스텀 커널 계획 및 M1~M4 실측 기록
     ├── 05-v2-max-context-game-plan.md     # v2 256K 컨텍스트 · 게임 모드 · Prefix 캐시 · M5C 결과
-    └── 06-v3-optimization-plan.md         # v3 Q4_K lm_head · M7 투명 MTP · M8 디코드 최적화 기록
+    ├── 06-v3-optimization-plan.md         # v3 Q4_K lm_head · M7 투명 MTP · M8 디코드 최적화 · 공개 벤치 기록
+    ├── 07-game-rpg-demo-validation.md     # 실전 RPG 웹 데모 · 6축 검증 및 4대 이슈 개선 보고서
+    └── images/                            # 웹 데모 실측 스크린샷 3종
 ```
 
 ---

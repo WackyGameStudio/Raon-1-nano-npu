@@ -191,6 +191,7 @@ public:
             messages.push_back({{"role", "user"}, {"content", prompt}});
         }
         const bool continued = req.value("continue_final_message", false);
+        pending_decode_ids_.clear();
         auto prepared = std::make_unique<Prepared>();
         const std::string rendered = render(std::move(messages), tools, continued, &prepared->prompt_tail);
         const std::vector<int> ids = tokenizer_->Encode(rendered);
@@ -204,7 +205,21 @@ public:
     }
 
     std::string decode(int32_t token) {
-        return tokenizer_->Decode({token});
+        if (std::find(eos_.begin(), eos_.end(), token) != eos_.end()) {
+            std::string flushed;
+            if (!pending_decode_ids_.empty()) {
+                flushed = tokenizer_->Decode(pending_decode_ids_);
+                pending_decode_ids_.clear();
+            }
+            return flushed + tokenizer_->Decode({token});
+        }
+        pending_decode_ids_.push_back(token);
+        std::string out = tokenizer_->Decode(pending_decode_ids_);
+        if (out.find("\xEF\xBF\xBD") == std::string::npos || pending_decode_ids_.size() >= 4) {
+            pending_decode_ids_.clear();
+            return out;
+        }
+        return {};
     }
 
     int configure(const std::string& name, const json& value) {
@@ -254,6 +269,7 @@ private:
     bool has_bos_ = false;
     bool enable_thinking_ = true;  // Raon-1-nano enables thinking by default
     std::string system_prompt_;
+    std::vector<int32_t> pending_decode_ids_;
 };
 
 int cb_load(void* obj, const flm_frontend_load_context_v1* ctx,
