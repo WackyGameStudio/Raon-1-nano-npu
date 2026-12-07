@@ -1723,7 +1723,7 @@ class StoryRpgEngine:
             if not self.session_md_path.exists():
                 header = (
                     f"# 《에텔가드: 붉은 달의 7일》 v2 세션 로그 (`{self.session_id}`)\n\n"
-                    "- 엔진: `Raon-1-nano-npu v3.0.0` (CRPG Mode-Adaptive + R1~R6)\n"
+                    "- 엔진: `Raon-1-nano-npu v0.3.0` (CRPG Mode-Adaptive + R1~R6)\n"
                     f"- 자동 저장 경로: `artifacts/rpg_logs/session_{self.session_id}.md` & `.jsonl`\n\n---\n\n"
                 )
                 self.session_md_path.write_text(header, encoding="utf-8")

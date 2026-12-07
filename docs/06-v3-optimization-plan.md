@@ -1,12 +1,12 @@
-# v3 Optimization & Engineering Improvement Plan
+# v0.3.0 Optimization & Engineering Improvement Plan
 
-본 문서는 `Raon-1-nano-npu` **v2.0.2**(`M5A`–`M5C` 완료 및 클린룸 E2E 검증 완료) 이후 실제 코드베이스, `model.q4nx` 바이너리 매니페스트, `refs/FastFlowLM` 호스트 런타임, 그리고 로컬 NPU 벤치마크(`CLIcK 100`, `IFBench 12/300`) 실측 결과를 바탕으로 재수립한 **v3 성능·품질·게임 UX 개선 계획서**입니다.
+본 문서는 `Raon-1-nano-npu` **v0.2.2**(`M5A`–`M5C` 완료 및 클린룸 E2E 검증 완료) 이후 실제 코드베이스, `model.q4nx` 바이너리 매니페스트, `refs/FastFlowLM` 호스트 런타임, 그리고 로컬 NPU 벤치마크(`CLIcK 100`, `IFBench 12/300`) 실측 결과를 바탕으로 재수립한 **v0.3.0 성능·품질·게임 UX 개선 계획서**입니다.
 
 ---
 
-## 1. v2.0.2 현재 상태 및 실측 베이스라인
+## 1. v0.2.2 현재 상태 및 실측 베이스라인
 
-### 1.1 배포·기능 완료 현황 (`v2.0.2`)
+### 1.1 배포·기능 완료 현황 (`v0.2.2`)
 - **확장 ABI / 릴리즈:** `flm.exe v1.0.14+` 호환 C ABI v1 플러그인(`raon_model_extension.dll`), GitHub Actions Windows x64 XDNA 2 자동 릴리즈 CI 및 HuggingFace 원격 `flm pull` (`file_records` SHA-256 무결성 검증 포함) 클린룸 E2E 통과.
 - **커스텀 XDNA 2 비트스트림 3종:**
   - `mm_rtm2_glu.xclbin`: Prefill `Q4_K` GEMM + Fused SwiGLU MLP
@@ -53,7 +53,7 @@
 
 ---
 
-## 3. v3 개선 트랙별 상세 분석 및 설계
+## 3. v0.3.0 개선 트랙별 상세 분석 및 설계
 
 ### Track 1 [최우선 · M6A]: `Q4_K lm_head` 활성화 및 품질·속도 A/B 검증
 - **핵심 교정 (코드 이미 95% 구현됨):**
@@ -141,7 +141,7 @@
 | **동일 `CLIcK-25` 품질 (`seed=42` 첫 25문항)** | `16/25` (`64.0%`, 1턴 `12/25`) | **`17/25` (`68.0%`, 1턴 `13/25`)** | **`+4.0 pp`**, `23/25` 예측 동일 (`parse_fail=0`) |
 | **동일 `CLIcK-25` 지속 속도 (`avg_ct ~1,200`)** | `18.03 tok/s` (`1,759 s`) | **`24.13 tok/s` (`1,332 s`)** | **`+33.8%` 가속** (열/대역폭 부담 대폭 완화) |
 
-* **M6A 결론 (`GO`):** 품질 손실 없이(`16/25 → 17/25`) 단문 **`41.58 tok/s`**, 지속 실전 부하 **`+33.8%` (`24.13 tok/s`)** 향상이 검증되었으므로 `Q4_K lm_head`를 v3 기본 양자화 권장 포맷으로 채택합니다. *(참고: `tests/test_raon_core.cpp`의 `lm_head.weight` 단위 테스트만 `lm_head_quant` 분기 추가 시 `raon_core_test.exe`에서도 직접 검증 가능.)*
+* **M6A 결론 (`GO`):** 품질 손실 없이(`16/25 → 17/25`) 단문 **`41.58 tok/s`**, 지속 실전 부하 **`+33.8%` (`24.13 tok/s`)** 향상이 검증되었으므로 `Q4_K lm_head`를 v0.3.0 기본 양자화 권장 포맷으로 채택합니다. *(참고: `tests/test_raon_core.cpp`의 `lm_head.weight` 단위 테스트만 `lm_head_quant` 분기 추가 시 `raon_core_test.exe`에서도 직접 검증 가능.)*
 
 ---
 
@@ -164,8 +164,8 @@
 | `Default` (`3 MB`, `2048`) | `34.73 tok/s` | `26.98 tok/s` | `24.38 tok/s` | P-코어에서는 `2K` 조기 오프로드 손해 |
 | `Default` (`0 MB`, `32768`) | `36.31 tok/s` | `28.02 tok/s` | `25.10 tok/s` | 소형 `<3MB` 텐서는 P-코어가 더 빠름 |
 | `Default` (`0 MB`, `2048`) | `37.05 tok/s` | `29.13 tok/s` | `26.39 tok/s` | 6턴 연속 평균 `29.72 tok/s` (vs `default_mb3` `31.52`) |
-| `GameMode` (`0 MB`, `4096` — 기존 v2.0.2) | `32.66 tok/s` | `24.76 tok/s` | `21.82 tok/s` | Zen 5c E-코어가 `2.5K~4K` MLA 부담 |
-| **`GameMode` (`0 MB`, `2048` — v3 개선 적용)** | **`34.15 tok/s`** | **`27.40 tok/s` (`+10.7%`)** | **`23.84 tok/s` (`+9.3%`)** | **E-코어 MLA 병목 해소, 6턴 연속 `26.98 tok/s`** |
+| `GameMode` (`0 MB`, `4096` — 기존 v0.2.2) | `32.66 tok/s` | `24.76 tok/s` | `21.82 tok/s` | Zen 5c E-코어가 `2.5K~4K` MLA 부담 |
+| **`GameMode` (`0 MB`, `2048` — v0.3.0 개선 적용)** | **`34.15 tok/s`** | **`27.40 tok/s` (`+10.7%`)** | **`23.84 tok/s` (`+9.3%`)** | **E-코어 MLA 병목 해소, 6턴 연속 `26.98 tok/s`** |
 
 ### 7.3 호스트 `Sampler` & 6턴 연속 부하 검증 (`ctx ~ 1500 / 2500`)
 * **호스트 `Sampler` 오버헤드 (`ctx~1500`, 192토큰):**
@@ -217,7 +217,7 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 * **$M=2$ 타깃 검증 비용 ($M=2$ 마이크로 배치 커널 가정, 가중치 1회 읽기):** `24.78 ms × (1.05~1.15)` + `Q4_K lm_head` ≈ **`29.5 ~ 32.5 ms`**
 * **사이클 총 소요 시간:** **`~34.4 ~ 37.5 ms`** → **이론 실효 속도 `~46.7 ~ 50.9 tok/s`**
   * vs `Q4_K lm_head` 단독 (`35.47 tok/s`): **`+31.7% ~ +43.5%` 순가속**
-  * vs `v2.0.2 Q8_NPU` (`32.56 tok/s`): **`+43.4% ~ +56.3%` 순가속**
+  * vs `v0.2.2 Q8_NPU` (`32.56 tok/s`): **`+43.4% ~ +56.3%` 순가속**
   * *(참고: 만약 M6A 없이 기존 `Q8_NPU lm_head` `6.73 ms`로 MTP를 돌렸다면 드래프트+검증 양쪽 세금으로 사이클당 `+6.64 ms`가 추가되어 순속도가 `~40~42 tok/s`에 그쳤을 것입니다.)*
 
 ### 9.3 최종 판정: **M7 Gate 1 통과 (`GO`) → Gate 2 우회 방식으로 즉시 착수**
@@ -234,13 +234,13 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 * **커널 확장 ([decode_gemv_aie.py](../kernels/raon_decode_gemv/iron/decode_gemv_aie.py), [q4k_core.h](../kernels/raon_decode_gemv/kernel/q4k_core.h), [qmm.cc](../kernels/raon_decode_gemv/kernel/qmm.cc)):**
   * 단일 `hw_context` 내 `mode 4` (`Q4_K` $M=2$ GEMV) 및 `mode 5` ($M=2$ Fused SwiGLU MLP) 추가, `noinline` 공유 헬퍼 및 파이프라인 루프로 16 KiB AIE2p 프로그램 메모리 제약 준수 (`core_0_2.elf .text = 15,600 B <= 16,384 B`, 타일 L1 `49.44 KiB / 64 KiB`).
   * XDNA 2 실기 단위 검증: `lm_head_q4k` `M=2` **`3.557~3.568 ms`** (`1.016x` of `M=1`, `cos >= 0.999994`, 두 토큰 argmax 100% 일치), `Fused Decode MLP` `M=2` **`0.379~0.416 ms`** (`cos >= 0.999905`), `rda.qkvgf_a` `M=2` **`0.203~0.208 ms`**.
-* **변환기 ([convert_q4nx.py](../scripts/convert_q4nx.py)):** `--include-mtp`로 `model.layers.24.*` (`Raon1NanoMTP` `36.61 MB`)를 `model.q4nx`에 통합 패킹 (`3,215.26 MB` / `2.994 GiB`, `950` 텐서 — 기존 `v2.0.2 Q8_NPU` 대비 여전히 **`-156.71 MB`** 절감).
+* **변환기 ([convert_q4nx.py](../scripts/convert_q4nx.py)):** `--include-mtp`로 `model.layers.24.*` (`Raon1NanoMTP` `36.61 MB`)를 `model.q4nx`에 통합 패킹 (`3,215.26 MB` / `2.994 GiB`, `950` 텐서 — 기존 `v0.2.2 Q8_NPU` 대비 여전히 **`-156.71 MB`** 절감).
 
 ### 10.2 M7B & M7C — C++ MTP 정합, 투명 1-토큰 룩어헤드 & 회귀 검증
 * **PyTorch BF16 vs C++ `Raon1NanoMTP` 정합:** `cos = 0.937823` (동일 프롬프트에서 Q4_K 타깃 모델 자체의 PyTorch BF16 대비 `cos = 0.929379`, Q8_NPU 타깃 `0.931594`를 상회) 및 **Top-3 드래프트 토큰 `[1826, 217211, 194357]` 100% 일치**.
 * **탐욕(Greedy) 64-토큰 A/B & 상태 불변식 (`tests/test_raon_core.cpp`):**
   * `step 0..10` 전 스텝 `cos = 0.999812 ~ 0.999982`, `step 10`에서의 단일 차이는 동일 로짓 값(`tie_gap = 0 ~ 0.25`)의 1-ULP BF16 반올림 타이브레이크 확인.
-  * `spec_.valid == true` 상태에서의 `checkpoint()/restore()` 4스텝 비트 일치(bit-exact), Prefix Tree Cache 6턴 멀티엔티티·LRU 테스트(`cos = 1.0` / `0.99965`), `v2.0.2 Q8_NPU` 회귀 테스트(`cos = 0.9991`) 모두 `exit 0` 통과.
+  * `spec_.valid == true` 상태에서의 `checkpoint()/restore()` 4스텝 비트 일치(bit-exact), Prefix Tree Cache 6턴 멀티엔티티·LRU 테스트(`cos = 1.0` / `0.99965`), `v0.2.2 Q8_NPU` 회귀 테스트(`cos = 0.9991`) 모두 `exit 0` 통과.
 * **C++ `raon_core_test.exe --bench` (`@ctx=512`, 32토큰):**
   * **`Default Mode`:** **`51.44 tok/s`** (`622.13 ms`, `spec: cyc=17, hit=15, miss=1`, `mtp=88.12 ms`, `lm=58.95 ms`, `mlp=161.43 ms`, `rda_proj=109.00 ms`, `mla_attn=55.77 ms`, `cpu_fb=457`).
   * **`GameMode` (`RAON_GAME_MODE=1`):** **`44.80 tok/s`** (`714.24 ms`, `spec: cyc=17, hit=15, miss=1`, `mtp=94.60 ms`, `mla_attn=95.30 ms`, `disps=1492`, `cpu_fb=0`).
@@ -251,7 +251,7 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 |---|---:|---:|---|
 | **`Default` 단문 (`57 tok`) / 256토큰 한국어 (`think=false`)** | `39.56` / `38.53 tok/s` | **`42.26` / `41.48 tok/s`** | `gen_256` `+7.7%` |
 | **`Default` 장문 (`2,973 tok`) / `<tool_call>`** | `34.87` / `35.17 tok/s` | **`37.04` / `49.31 tok/s`** | `<tool_call>` **`+40.2%`** (`0.629 s`) |
-| **`Default` `CLIcK-25` (`seed=42`, `max_tok=2048`)** | `17/25` (`24.13 tok/s`, M6A) | **`17/25 (68.00%)`, `42.23 tok/s`** | **정확도 손실 0 / 실전 지속 속도 `+75.0%`** (vs `v2.0.2 Q8` `2.34x`) |
+| **`Default` `CLIcK-25` (`seed=42`, `max_tok=2048`)** | `17/25` (`24.13 tok/s`, M6A) | **`17/25 (68.00%)`, `42.23 tok/s`** | **정확도 손실 0 / 실전 지속 속도 `+75.0%`** (vs `v0.2.2 Q8` `2.34x`) |
 | **`GameMode` 256토큰 / 장문 (`2,973 tok`) / `<tool_call>`** | `34.94` / `26.98` / `30.85 tok/s` | **`37.94` / `31.56` / `41.76 tok/s`** | 장문 **`+17.0%`**, `<tool_call>` **`+35.4%`** |
 | **`GameMode` NPC (`budget_128 / 256 / 512 / 2048` 평균 지연)** | `1.63 / 1.14 / 1.16 / 1.06 s` (M6C) | **`1.27 / 0.94 / 0.93 / 0.96 s`** | **전 구간 `1초` 이내 응답**, `<tool_call> 50.1~50.4 tok/s`, `bf=0/20` |
 
@@ -274,15 +274,15 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 2. **CPU `Q8`/`BF16` $M = 2$ 2-토큰 가중치 재사용 (`compute_q8_rowmajor_block`, `compute_bf16_f32_block` `t + 2 <= m_tokens`):** `mhc.phi`, `ple_gate`, `ple_proj`, `rda.f_b_proj`, `rda.b_w_proj`의 사이클당 **`~28.5 MB`** 중복 가중치 읽기·역양자화 제거.
 3. **AVX-512 벡터화 & 힙 할당 제거:** `argmax_bf16_avx512`(`259,840` 로짓), `compute_normed_hidden_with_weight`, `decode_q8_row_to_bf16` AVX-512 전환, `run_mla_attn_step_for_layer`·`mtp_populate_kv_range` 재사용 스크래치 버퍼화, `step_2_tokens` NPU MLA 경로 레지스터 `W_UK`/`W_UV` 2-토큰 공유.
 
-### 11.3 `v2.0.2 (Q8_NPU)` → `M6 (Q4_K)` → `M7 (MTP)` → `M8` 종합 실측 비교
+### 11.3 `v0.2.2 (Q8_NPU)` → `M6 (Q4_K)` → `M7 (MTP)` → `M8` 종합 실측 비교
 
-| 워크로드 / 지표 | `v2.0.2 (Q8_NPU)` | `M6A/B/C (Q4_K)` | `M7 (MTP)` | **`M8` (최종)** | 비고 / 향상 |
+| 워크로드 / 지표 | `v0.2.2 (Q8_NPU)` | `M6A/B/C (Q4_K)` | `M7 (MTP)` | **`M8` (최종)** | 비고 / 향상 |
 |---|---:|---:|---:|---:|---|
 | **C++ `Default` Decode 64-tok (`28-tok prompt`)** | - | `38.26 tok/s` (`MTP=OFF`) | `40.92 tok/s` | **`46.23 tok/s`** | vs `MTP=OFF` **`+18.3%`~`+20.8%`** |
-| **C++ `Default` Decode `@ctx=512 / 2048` (`32tok`)** | `32.56 tok/s` (`@512`) | `35.47 tok/s` (`@512`) | `51.44` / `46.69 tok/s` | **`52.10` / `45.91 tok/s`** | vs `v2.0.2 @512` **`+60.0%`** |
+| **C++ `Default` Decode `@ctx=512 / 2048` (`32tok`)** | `32.56 tok/s` (`@512`) | `35.47 tok/s` (`@512`) | `51.44` / `46.69 tok/s` | **`52.10` / `45.91 tok/s`** | vs `v0.2.2 @512` **`+60.0%`** |
 | **C++ `GameMode` Decode 64-tok (`64/64` 일치)** | - | `33.10 tok/s` (`MTP=OFF`) | `37.77 tok/s` | **`42.01 tok/s`** | vs `MTP=OFF` **`+22.0%`~`+26.9%`** |
-| **C++ `GameMode` `@ctx=512 / 2048` (`32tok`)** | `29.1 tok/s` (`@512`) | `31.52 tok/s` (`@512`) | `44.80` / `37.68 tok/s` | **`48.67` / `39.46 tok/s`** | vs `v2.0.2 @512` **`+67.3%`** |
-| **라이브 `flm.exe` `Default` 단문 / 256토큰 한국어** | `35.30` / `32.68 tok/s` | `41.58` / `37.68 tok/s` | `42.26` / `41.48 tok/s` | **`42.98` / `42.55 tok/s`** | vs `v2.0.2` **`+21.8%` / `+30.2%`** |
+| **C++ `GameMode` `@ctx=512 / 2048` (`32tok`)** | `29.1 tok/s` (`@512`) | `31.52 tok/s` (`@512`) | `44.80` / `37.68 tok/s` | **`48.67` / `39.46 tok/s`** | vs `v0.2.2 @512` **`+67.3%`** |
+| **라이브 `flm.exe` `Default` 단문 / 256토큰 한국어** | `35.30` / `32.68 tok/s` | `41.58` / `37.68 tok/s` | `42.26` / `41.48 tok/s` | **`42.98` / `42.55 tok/s`** | vs `v0.2.2` **`+21.8%` / `+30.2%`** |
 | **라이브 `flm.exe` `Default` `<tool_call>` / `3K` 장문** | - | `39.21` / `31.00 tok/s` | **`49.31`** / `37.04 tok/s` | **`48.48` / `38.26 tok/s`** | vs M6A/M6B **`+23.6%` / `+23.4%`** |
 | **라이브 `flm.exe` `GameMode` 256토큰 / `<tool_call>` / `3K`** | `-` / `-` / `21.82 tok/s` (`4K`) | `34.15` / `-` / `27.40 tok/s` | `37.94` / `41.76` / `31.56 tok/s` | **`40.87` / `46.20` / `33.74 tok/s`** | vs `MTP=OFF` **`+17% ~ +50%`** |
 | **라이브 `GameMode` NPC (`budget_512` / 무제한 평균)** | - | `1.16 s` / `1.06 s` | `0.93 s` / `0.96 s` | **`0.89 s` / `0.88 s`** (`<tool_call> 53.6 tok/s`) | **모두 `1초` 미만** (`-23.3%` vs M6C) |
@@ -290,20 +290,20 @@ M6B에서 실측한 `Default Mode` + `Q4_K lm_head` 1토큰 기준(`28.19 ms/tok
 
 ---
 
-## 12. v3.0.0 GameMode 공식 공개 벤치마크 실측 및 분석 (`CLIcK-100` · `IFBench-300`)
+## 12. v0.3.0 GameMode 공식 공개 벤치마크 실측 및 분석 (`CLIcK-100` · `IFBench-300`)
 
-`v3.0.0` (`Q4_K lm_head` + `Raon1NanoMTP k=1` + M8) 최종 릴리즈 빌드 + **`RAON_GAME_MODE=1`** (`affinity=0xcccc`, `below_normal`, `decode_npu_min_mb=0`, `mla_decode=on(min_kv=2048)`) + `flm.exe serve --ctx-len 65536` 환경에서 [eval_benchmarks.py](../scripts/eval_benchmarks.py) 공개 벤치마크 실측을 수행했습니다 (`artifacts/eval_v300_gamemode/`).
+`v0.3.0` (`Q4_K lm_head` + `Raon1NanoMTP k=1` + M8) 최종 릴리즈 빌드 + **`RAON_GAME_MODE=1`** (`affinity=0xcccc`, `below_normal`, `decode_npu_min_mb=0`, `mla_decode=on(min_kv=2048)`) + `flm.exe serve --ctx-len 65536` 환경에서 [eval_benchmarks.py](../scripts/eval_benchmarks.py) 공개 벤치마크 실측을 수행했습니다 (`artifacts/eval_v300_gamemode/`).
 
 ### 12.1 종합 점수 및 속도 비교
 
-| 벤치마크 | 문항 수 (`N`) | 조건 (`max_tokens`) | `v3.0.0 GameMode` | 공식 `BF16` | `Delta` | 비고 / 평균 Decode 속도 |
+| 벤치마크 | 문항 수 (`N`) | 조건 (`max_tokens`) | `v0.3.0 GameMode` | 공식 `BF16` | `Delta` | 비고 / 평균 Decode 속도 |
 |---|---:|---|---:|---:|---:|---|
 | **`CLIcK (ko)`** | `100` (`seed=42`) | `temp=0.1`, `rln=-1`, `2048` | **`62.00%`** (`62/100`, Turn-1 `44.00%`) | `65.2%` | **`-3.20 pp`** | `95% CI [52.2, 70.9]`, `bf=54` (`25/54=46.3%` 복구), `pf=1`, **`26.52 tok/s`** (`95.5분`, `avg_comp=1,361.0`) |
 | **`IFBench (en)`** | `300` (풀셋) | `temp=0.1`, `rln=-1`, `3072` | **`63.00%`** (`189/300`, Loose `66.00%`) | `75.9%` | `-12.90 pp` | Inst Strict **`63.95%`** / Loose **`67.15%`**, `trunc=101` (`bf=98`), `empty=0`, **`27.91 tok/s`** (`5.97시간`, `avg_comp=1,679.6`) |
 
-* **`v2.0.2` 대비 `CLIcK-100` 향상 (`RAON_GAME_MODE=1` 기준):**
-  * 기존 `v2.0.2` (`Default`, `Q8_NPU`): `61.00%` (`61/100`), `bf=57`, `parse_fail=1`, 평균 Decode **`18.20 tok/s`**.
-  * **`v3.0.0 GameMode` (Zen 5c E-코어 격리 상태):** **`62.00%` (`+1.00 pp`)**, `bf=54` (`-3건`), 평균 Decode **`26.52 tok/s`** (**`+45.7%` 가속**).
+* **`v0.2.2` 대비 `CLIcK-100` 향상 (`RAON_GAME_MODE=1` 기준):**
+  * 기존 `v0.2.2` (`Default`, `Q8_NPU`): `61.00%` (`61/100`), `bf=57`, `parse_fail=1`, 평균 Decode **`18.20 tok/s`**.
+  * **`v0.3.0 GameMode` (Zen 5c E-코어 격리 상태):** **`62.00%` (`+1.00 pp`)**, `bf=54` (`-3건`), 평균 Decode **`26.52 tok/s`** (**`+45.7%` 가속**).
   * `KIIP_society` (`13/14 = 92.9%`), `KIIP_geography` (`3/4 = 75.0%`) 등 한국 사회·문화 문항에서 강점을 보였으며, `CLIcK` 평균 생성 길이 `1,361` 토큰의 장시간 부하에서도 안정적으로 동작했습니다.
 
 ### 12.2 `IFBench (en)` 풀셋 상세 분석 (`1턴 완결` vs `상한 절단`)

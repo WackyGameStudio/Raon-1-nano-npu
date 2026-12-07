@@ -37,16 +37,16 @@ tags:
 # Raon-1-nano-NPU2 (Q4NX for FastFlowLM / AMD XDNA 2)
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Raon--1--nano--npu-181717?logo=github)](https://github.com/WackyGameStudio/Raon-1-nano-npu)
-[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-blue)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v3.0.0)
+[![Release v0.3.0](https://img.shields.io/badge/Release-v0.3.0-blue)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0)
 [![Base Model](https://img.shields.io/badge/Base%20Model-KRAFTON%2FRaon--1--nano-green)](https://huggingface.co/KRAFTON/Raon-1-nano)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-lightgrey)](https://github.com/WackyGameStudio/Raon-1-nano-npu/blob/main/LICENSE)
 
 > **Source Code, Custom XDNA 2 Kernels, Empirical Studies & Interactive Web Demos:**
 > **[github.com/WackyGameStudio/Raon-1-nano-npu](https://github.com/WackyGameStudio/Raon-1-nano-npu)**
 
-Pre-quantized `Q4NX` checkpoint (`v3.0.0`, `3,215.26 MB` / `~2.99 GiB`) of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.13B` total parameters = `1.60B` Per-Layer Embeddings + **`1.53B` active weights**) compiled and accelerated for **AMD Ryzen AI XDNA 2 (`npu2` / `aie2p`)** via the custom FastFlowLM extension in [`Raon-1-nano-npu`](https://github.com/WackyGameStudio/Raon-1-nano-npu).
+Pre-quantized `Q4NX` checkpoint (`v0.3.0`, `3,215.26 MB` / `~2.99 GiB`) of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.13B` total parameters = `1.60B` Per-Layer Embeddings + **`1.53B` active weights**) compiled and accelerated for **AMD Ryzen AI XDNA 2 (`npu2` / `aie2p`)** via the custom FastFlowLM extension in [`Raon-1-nano-npu`](https://github.com/WackyGameStudio/Raon-1-nano-npu).
 
-> **v3.0.0 Highlights:** Uses unified **`Q4_K` `lm_head`** + bundles native **`Raon1NanoMTP` (`k=1` transparent speculative decoding)** + unified `M=2` XDNA 2 IRON decode kernels (`mode 4/5`) + internal **Prefix Tree Cache** + **`RAON_GAME_MODE=1`** Zen 5c E-core isolation. Requires the [`Raon-1-nano-npu v3.0.0`](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v3.0.0) extension bundle.
+> **v0.3.0 Highlights:** Uses unified **`Q4_K` `lm_head`** + bundles native **`Raon1NanoMTP` (`k=1` transparent speculative decoding)** + unified `M=2` XDNA 2 IRON decode kernels (`mode 4/5`) + internal **Prefix Tree Cache** + **`RAON_GAME_MODE=1`** Zen 5c E-core isolation. Requires the [`Raon-1-nano-npu v0.3.0`](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0) extension bundle.
 
 ---
 
@@ -110,7 +110,7 @@ Because `Raon-1-nano` uses **`1.53B` active weights**, prompting style matters s
 
 ## One-Click Download & Serve (`flm.exe v1.0.14+`)
 
-1. Download **`raon1-nano-npu-v3.0.0-win-x64-npu2.zip`** from [GitHub Releases (`v3.0.0`)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v3.0.0) and extract it.
+1. Download **`raon1-nano-npu-v0.3.0-win-x64-npu2.zip`** from [GitHub Releases (`v0.3.0`)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0) and extract it.
 2. Pull the pre-quantized weights from this HuggingFace repo via `flm`:
    ```powershell
    flm.exe --model-extension .\\extension.json pull raon1-nano:3.1b

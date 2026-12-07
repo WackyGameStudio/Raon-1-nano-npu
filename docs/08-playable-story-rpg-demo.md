@@ -1,6 +1,6 @@
 # 플레이 가능한 스토리형 RPG 미니게임 & AI 시스템 실험실 (`《에텔가드: 붉은 달의 7일》`)
 
-본 문서는 기존 `4K/8K/12K` 스트레스 검증 워크벤치([`demo/`](../demo/), [07-game-rpg-demo-validation.md](07-game-rpg-demo-validation.md))를 그대로 보존한 채, 실제로 유저가 **대륙 지도 → 국가/지역 → NPC 설정 모달 → 자유 키보드 입력** 흐름을 따라 플레이하고 **지식 격리·진영 친화도·관점 변형 소문 전파**를 실시간 실험할 수 있도록 새롭게 구축한 스토리형 RPG 미니게임 **`demo_rpg/`**의 설계, UI 워크스루 및 `Raon-1-nano-npu v3.0.0` 실기 검증 결과를 정리합니다.
+본 문서는 기존 `4K/8K/12K` 스트레스 검증 워크벤치([`demo/`](../demo/), [07-game-rpg-demo-validation.md](07-game-rpg-demo-validation.md))를 그대로 보존한 채, 실제로 유저가 **대륙 지도 → 국가/지역 → NPC 설정 모달 → 자유 키보드 입력** 흐름을 따라 플레이하고 **지식 격리·진영 친화도·관점 변형 소문 전파**를 실시간 실험할 수 있도록 새롭게 구축한 스토리형 RPG 미니게임 **`demo_rpg/`**의 설계, UI 워크스루 및 `Raon-1-nano-npu v0.3.0` 실기 검증 결과를 정리합니다.
 
 ---
 
@@ -63,7 +63,7 @@
 ## 4. UI 워크스루 & 원클릭 실행 (`demo_rpg/`)
 
 ```powershell
-# 원클릭 실행 (flm.exe v3.0.0 GameMode 자동 기동 + PrefixCache=2048 MiB / Stride=512 + http://127.0.0.1:8090)
+# 원클릭 실행 (flm.exe + Raon-1-nano-npu v0.3.0 GameMode 자동 기동 + PrefixCache=2048 MiB / Stride=512 + http://127.0.0.1:8090)
 .\demo_rpg\run_rpg.ps1
 ```
 
@@ -82,9 +82,9 @@
 
 ---
 
-## 5. `Raon-1-nano-npu v3.0.0` 라이브 실기 검증 결과
+## 5. `Raon-1-nano-npu v0.3.0` 라이브 실기 검증 결과
 
-`flm.exe v3.0.0` (`RAON_GAME_MODE=1`, `--ctx-len 65536`, `RAON_PREFIX_CACHE_MB=2048`, `RAON_PREFIX_STRIDE=512`) 환경에서 API/SSE E2E 및 `1440×900` 브라우저 전체 워크스루를 수행한 실측 결과입니다.
+`flm.exe` (`Raon-1-nano-npu v0.3.0`, `RAON_GAME_MODE=1`, `--ctx-len 65536`, `RAON_PREFIX_CACHE_MB=2048`, `RAON_PREFIX_STRIDE=512`) 환경에서 API/SSE E2E 및 `1440×900` 브라우저 전체 워크스루를 수행한 실측 결과입니다.
 
 | 검증 항목 | 측정 시나리오 | 실측 수치 / 동작 결과 | 판정 |
 |---|---|---|---|

@@ -15,7 +15,7 @@
   4. **사용자 직접 입력 Live 테스트 + A/B 비교 + 실시간 NPU 텔레메트리** (`TTFT`, `Decode tok/s`, `Prompt tok`, `think` 길이, `JSON/Tool` 통과 여부)
 
 ### 1.2 상단 글로벌 스튜디오 바
-- NPU 서버 연결 상태(`flm.exe` v3.0.0, `RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`), 현재 활성 파라미터 요약(`Total 3.13B / Active 1.53B Q4NX`), **A/B 비교 모드 토글**, **테스트 리포트 내보내기(.md/.json)** 제공.
+- NPU 서버 연결 상태(`flm.exe` + `Raon-1-nano-npu v0.3.0`, `RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`), 현재 활성 파라미터 요약(`Total 3.13B / Active 1.53B Q4NX`), **A/B 비교 모드 토글**, **테스트 리포트 내보내기(.md/.json)** 제공.
 
 ---
 
@@ -102,7 +102,7 @@
 ```text
 demo_showcase/
 ├── studio_presets.py      # 6대 워크스테이션별 원리 설명, 적합도 등급, 한국어 실전 프리셋 24종, 스코핑 툴 모의 환경
-├── studio_engine.py       # flm.exe v3.0.0 연동 엔진 (U2/U3/U4/U5/U6/A-B 비교, 텔레메트리·성공 판정, 위자드 생성)
+├── studio_engine.py       # flm.exe (Raon-1-nano-npu v0.3.0) 연동 엔진 (U2/U3/U4/U5/U6/A-B 비교, 텔레메트리·성공 판정, 위자드 생성)
 ├── server.py              # Zero-dependency HTTP + SSE 서버 (포트 8092 권장, /api/studio/presets, /api/studio/run, /api/studio/ab)
 ├── run_showcase.ps1       # RAON_GAME_MODE=1 + PrefixCache=2048MiB + 스튜디오 원클릭 런처
 └── static/

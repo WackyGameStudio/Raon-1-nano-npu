@@ -1,13 +1,13 @@
-# v2 Implementation Plan: 262K Max Context, Game-Coexistence Runtime & Control-Packet Switching
+# v0.2.0 Implementation Plan: 262K Max Context, Game-Coexistence Runtime & Control-Packet Switching
 
-## 1. v1.0 Baseline & Target Use Case
+## 1. v0.1.0 Baseline & Target Use Case
 
-v1.0 (`197b2cd`) established a verified hybrid NPU+CPU engine for `KRAFTON/Raon-1-nano` (`3.1B`) on AMD Ryzen AI 7 350 (`XDNA 2 / npu2`, 8c/16t Zen 5, 64 GB RAM):
+v0.1.0 (`197b2cd`) established a verified hybrid NPU+CPU engine for `KRAFTON/Raon-1-nano` (`3.1B`) on AMD Ryzen AI 7 350 (`XDNA 2 / npu2`, 8c/16t Zen 5, 64 GB RAM):
 - **Prefill `L = 512`:** **`836.29 tok/s`** (`612.23 ms` — **3.01x** vs Phase 2.5, **12.76x** vs Phase 2B)
 - **Prefill `L = 4096`:** **`735.99 tok/s`** (`5,565.32 ms` — **5.51x** vs Phase 2.5)
 - **Decode `M = 1`:** **`31.81–32.99 tok/s`** (`raon_core_test.exe`), live `flm.exe serve --ctx-len 8192`: **`35.30 tok/s`** (`short_ko`), **`32.68 tok/s`** (`256 tok`), **`750.31 tok/s`** (`735 tok` prefill, TTFT `0.98 s`).
 
-**v2 Target Scenario:** Running GPU+CPU-intensive games concurrently with multi-agent LLM reasoning/tool calls (shared world lore, isolated faction knowledge, chronological NPC long-term memory, background NPC gossip) over the standard OpenAI HTTP API (`flm.exe serve`).
+**v0.2.0 Target Scenario:** Running GPU+CPU-intensive games concurrently with multi-agent LLM reasoning/tool calls (shared world lore, isolated faction knowledge, chronological NPC long-term memory, background NPC gossip) over the standard OpenAI HTTP API (`flm.exe serve`).
 This shifts the design priority toward:
 1. Full **`262,144` (`256K`)** native context support without memory blowup.
 2. **Low-CPU / DRAM-friendly Game Coexistence** so game 1% Low FPS does not stutter.
@@ -15,7 +15,7 @@ This shifts the design priority toward:
 
 ---
 
-## 2. Root-Cause Audit: Why v1.0 Stopped at ~4K–32K
+## 2. Root-Cause Audit: Why v0.1.0 Stopped at ~4K–32K
 
 While persistent state memory at `262,144` tokens is small (`1.69 GiB` MLA latent cache at `6.75 KiB/tok` across 6 layers + `19.27 MiB` constant `O(1)` RDA state), four execution blockers prevent scaling to `64K–256K`:
 
@@ -30,7 +30,7 @@ While persistent state memory at `262,144` tokens is small (`1.69 GiB` MLA laten
 
 ---
 
-## 3. v2 Milestones
+## 3. v0.2.0 Milestones
 
 ### Milestone 5A — 262,144 (256K) Core & Game Memory Protection
 1. **`raon_mla_prefill` v2 (Split-KV + Native `bfp16ebs8` + `conv_even` + `(m, l)` FP32 Output Strip):**
@@ -55,7 +55,7 @@ While persistent state memory at `262,144` tokens is small (`1.69 GiB` MLA laten
 1. Bundle `mm_rtm2_glu` and `raon_mla_prefill` v2 in a single XRT `hw_context` via `aie2p-launchlib`, cutting inter-op switch cost **~26x** (`2.32 ms → ~0.09 ms`) across 64K–256K Split-KV runs.
 2. Optionally offload `Absorbed MLA` decode (`M = 1`) to a dedicated NPU bitstream (`raon_mla_decode.xclbin`).
 
-*(Future v3 Track: `Raon1NanoMTP` 55M speculative decoding via `flm_backend_speculation_v1`.)*
+*(Future v0.3.0 Track: `Raon1NanoMTP` 55M speculative decoding via `flm_backend_speculation_v1`.)*
 
 ---
 

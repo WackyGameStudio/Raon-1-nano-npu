@@ -9,7 +9,7 @@ on:
       xclbin_tag:
         description: "Release tag to reuse prebuilt AIE2p .xclbin kernels from"
         required: false
-        default: "v3.0.0"
+        default: "v0.3.0"
         type: string
       version_label:
         description: "Archive version label for manual dispatch"
@@ -152,11 +152,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = "${{ inputs.xclbin_tag }}"
           $isDefaultTag = [string]::IsNullOrWhiteSpace($tag)
-          if ($isDefaultTag) { $tag = "v3.0.0" }
+          if ($isDefaultTag) { $tag = "v0.3.0" }
 
           # Wait briefly if the tag release exists or is being created with its asset upload.
           $hasTag = $false
-          $maxAttempts = if ($tag -eq "v3.0.0") { 6 } else { 1 }
+          $maxAttempts = if ($tag -eq "v0.3.0") { 6 } else { 1 }
           for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
               gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
@@ -172,8 +172,8 @@ jobs:
           }
 
           if (-not $hasTag) {
-            if ($tag -eq "v3.0.0") {
-              throw "Release $tag not found; refusing to fall back to older v2.x xclbins without M=2 MTP support."
+            if ($tag -eq "v0.3.0") {
+              throw "Release $tag not found; refusing to fall back to older v0.2.x xclbins without M=2 MTP support."
             }
             $tag = gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q ".[0].tagName"
             if ([string]::IsNullOrWhiteSpace($tag)) {

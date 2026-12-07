@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    One-click launcher for 《에텔가드: 붉은 달의 7일》 Story RPG & Raon-1-nano-npu v3.0.0 GameMode.
+    One-click launcher for 《에텔가드: 붉은 달의 7일》 Story RPG & Raon-1-nano-npu v0.3.0 GameMode.
 #>
 [CmdletBinding()]
 param(
@@ -19,7 +19,7 @@ $env:RAON_PREFIX_STRIDE = "512"
 
 $Listening = Get-NetTCPConnection -LocalPort $FlmPort -State Listen -ErrorAction SilentlyContinue
 if (-not $Listening) {
-    Write-Host "[demo_rpg] Starting flm.exe v3.0.0 (GameMode, PrefixCache=2048MiB, Stride=512) on port $FlmPort..."
+    Write-Host "[demo_rpg] Starting flm.exe (Raon-1-nano-npu v0.3.0 GameMode, PrefixCache=2048MiB, Stride=512) on port $FlmPort..."
     Start-Process pwsh -ArgumentList @(
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
         (Join-Path $RepoRoot "scripts\run_server.ps1"),

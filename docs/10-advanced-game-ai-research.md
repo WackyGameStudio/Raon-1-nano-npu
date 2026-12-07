@@ -1,6 +1,6 @@
 # Raon-1-nano-npu 심화 게임 AI 실증 연구 보고서 (R1~R6)
 
-> **후속 연구 범위:** [09-prompt-decoding-study.md](09-prompt-decoding-study.md)에서 확인된 한계와 차기 과제 6대 축(**R1~R6**)을 `Raon-1-nano-npu v3.0.0` (`RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`, `Stride=512`, `--ctx-len 65536`) 환경에서 총 **482건**의 정량·정성 에피소드(`utf8_bad = 0`)와 Bootstrap 95% 신뢰구간으로 실증 분석한 보고서다.
+> **후속 연구 범위:** [09-prompt-decoding-study.md](09-prompt-decoding-study.md)에서 확인된 한계와 차기 과제 6대 축(**R1~R6**)을 `Raon-1-nano-npu v0.3.0` (`RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`, `Stride=512`, `--ctx-len 65536`) 환경에서 총 **482건**의 정량·정성 에피소드(`utf8_bad = 0`)와 Bootstrap 95% 신뢰구간으로 실증 분석한 보고서다.
 
 ---
 
@@ -25,7 +25,7 @@
 ## 2. 실험 환경 및 공통 설계
 
 ### 2.1 서버 · 하드웨어 · 측정 조건
-- **대상 모델 및 런타임:** `Raon-1-nano-npu` v3.0.0 (FastFlowLM NPU 백엔드, `--ctx-len 65536`)
+- **대상 모델 및 런타임:** `Raon-1-nano-npu` v0.3.0 (FastFlowLM NPU 백엔드, `--ctx-len 65536`)
 - **게임 모드 환경변수:** `RAON_GAME_MODE=1`, `RAON_PREFIX_CACHE_MB=2048`, `RAON_PREFIX_STRIDE=512` (전용 연구 데몬 `http://127.0.0.1:52634/v1/chat/completions`)
 - **표준 툴 스키마 (`CANONICAL_TOOLS`, 6종):**
   - 읽기 전용 3종(`READ_ONLY_TOOLS`): `get_inventory`, `get_player_status`, `get_quest_context`
@@ -201,7 +201,7 @@
 
 ## 9. 통합 실전 플레이북 (Production Playbook v2) & `demo_rpg/` 적용 로드맵
 
-1차 연구와 2차 심화 연구(R1~R6)를 종합한 **`Raon-1-nano-npu v3.0.0` RPG AI 엔진 권장 표준 구성**은 다음과 같다.
+1차 연구와 2차 심화 연구(R1~R6)를 종합한 **`Raon-1-nano-npu v0.3.0` RPG AI 엔진 권장 표준 구성**은 다음과 같다.
 
 | 계층 / 상황 | 권장 설계 (Empirical Best Practice) | 근거 트랙 | 기대 효과 |
 | :--- | :--- | :---: | :--- |

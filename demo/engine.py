@@ -1,4 +1,4 @@
-"""4-Tier Append-Only Game AI Orchestrator for Raon-1-nano-npu v3.0.0 (GameMode)."""
+"""4-Tier Append-Only Game AI Orchestrator for Raon-1-nano-npu v0.3.0 (GameMode)."""
 
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 # 실전 게임 AI (`에텔가드 연대기` RPG 샌드박스) 설계 · 검증 및 엔지니어링 보고서
 
-본 문서는 `Raon-1-nano-npu v3.0.0` (`RAON_GAME_MODE=1`, `Q4_K lm_head`, `k=1` 투명 MTP, `PrefixTreeCache`)를 **실제 상용 RPG 한 챕터 분량(`4K` / `8K` / `12K` 컨텍스트, 3대 진영 · 6명 NPC · 시간순 장기기억 · 소문 전파 · 도구 호출)** 환경에 투입해 검증한 아키텍처, 웹 워크벤치 스크린샷, 실측 6축 결과 및 실전 테스트로 발굴·수정한 엔지니어링 개선 내역을 정리합니다.
+본 문서는 `Raon-1-nano-npu v0.3.0` (`RAON_GAME_MODE=1`, `Q4_K lm_head`, `k=1` 투명 MTP, `PrefixTreeCache`)를 **실제 상용 RPG 한 챕터 분량(`4K` / `8K` / `12K` 컨텍스트, 3대 진영 · 6명 NPC · 시간순 장기기억 · 소문 전파 · 도구 호출)** 환경에 투입해 검증한 아키텍처, 웹 워크벤치 스크린샷, 실측 6축 결과 및 실전 테스트로 발굴·수정한 엔지니어링 개선 내역을 정리합니다.
 
 ---
 
@@ -48,7 +48,7 @@
 
 ## 3. 실전 스케일(`4K / 8K / 12K`) 6축 검증 실측 결과
 
-실제 `v3.0.0 GameMode` 라이브 서버(`--ctx-len 65536`, `prefix_cache_mb=2048`, `prefix_stride=512`, `mtp=on(k=1)`)에서 [run_stress_suite.py](../demo/run_stress_suite.py)를 실행한 결과입니다 (`artifacts/demo_stress/report.md`, `total_utf8_corrupt_count = 0`).
+실제 `v0.3.0 GameMode` 라이브 서버(`--ctx-len 65536`, `prefix_cache_mb=2048`, `prefix_stride=512`, `mtp=on(k=1)`)에서 [run_stress_suite.py](../demo/run_stress_suite.py)를 실행한 결과입니다 (`artifacts/demo_stress/report.md`, `total_utf8_corrupt_count = 0`).
 
 ### 3.1 멀티-엔티티 `PrefixTreeCache` 전환 성능 (`Suite 1`)
 
@@ -84,7 +84,7 @@
    - **해결:** 플레이어가 구역에 진입할 때 `prewarm_zone()`으로 해당 구역 NPC를 백그라운드 예열(`max_tokens=1, think=False`)하도록 설계해, **전투 콜아웃 지연을 `16.45s → 1.26~2.40s`(`6.9x` 단축)**로 낮췄습니다.
 3. **자유 텍스트 `<tool_call>` vs FLM Grammar Engine (`tools` 파라미터):**
    - `Suite 4` 2차 측정에서 모델이 `{"name":give_quest,...}`처럼 키 값 따옴표를 생략해 파싱이 `2/4` 실패했습니다(직접 단축 문법 보정은 추가했으나 비유효 JSON 방어는 한계 존재).
-   - **권장 구현:** 상용 게임 클라이언트에서는 시스템 프롬프트 텍스트 규칙에만 의존하지 말고 OpenAI 요청의 **`tools=[...]` 배열을 명시적으로 전달해 FLM 내장 Grammar Engine을 활성화**해야 `100%` 스키마 무결성을 보장할 수 있습니다(v3.0.0 클린룸 E2E에서 `tools` 배열 전달 시 정상 동작 확인 완료).
+   - **권장 구현:** 상용 게임 클라이언트에서는 시스템 프롬프트 텍스트 규칙에만 의존하지 말고 OpenAI 요청의 **`tools=[...]` 배열을 명시적으로 전달해 FLM 내장 Grammar Engine을 활성화**해야 `100%` 스키마 무결성을 보장할 수 있습니다(v0.3.0 클린룸 E2E에서 `tools` 배열 전달 시 정상 동작 확인 완료).
 4. **3.1B 자유 요약의 수치 망각(`40%`) → 하이브리드 구조화 팩트 원장(`100%`):**
    - `think=false` 일괄 요약만으로는 `'청동 부품 7개'`, `'해독제 4병'` 등 정확 수치가 쉽게 누락됩니다.
    - **해결:** [engine.py](../demo/engine.py)의 `extract_structured_facts()` + `Tier 3 [구조화 기억 원장]`처럼 **정확한 수치·코드·아이템은 결정론적 원장으로 분리 고정**하고 서사 맥락만 LLM으로 압축해 **사실 보존율 `40% → 100%`**를 달성했습니다.

@@ -491,7 +491,7 @@ def score_ifbench(
 def write_summary_and_report(
     out_dir: Path,
     bench_summaries: dict[str, dict[str, Any]],
-    title: str = "Raon-1-nano NPU (Q4NX v3.0.0) Local Benchmark Report",
+    title: str = "Raon-1-nano NPU (Q4NX v0.3.0) Local Benchmark Report",
 ) -> None:
     summary_path = out_dir / "summary.json"
     merged: dict[str, Any] = {}
@@ -832,7 +832,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/eval_v202"))
     parser.add_argument(
         "--report-title",
-        default="Raon-1-nano NPU (Q4NX v3.0.0) Local Benchmark Report",
+        default="Raon-1-nano NPU (Q4NX v0.3.0) Local Benchmark Report",
     )
     parser.add_argument("--ifbench-repo", type=Path, default=Path("refs/IFBench"))
     parser.add_argument("--timeout", type=float, default=300.0)

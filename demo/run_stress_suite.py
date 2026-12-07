@@ -1,4 +1,4 @@
-"""Automated 6-axis real-scale RPG stress test suite for Raon-1-nano-npu v3.0.0."""
+"""Automated 6-axis real-scale RPG stress test suite for Raon-1-nano-npu v0.3.0."""
 
 from __future__ import annotations
 
@@ -341,7 +341,7 @@ def write_report(out_dir: Path, data: dict[str, Any]) -> None:
     data["total_utf8_corrupt_count"] = tot_utf8
 
     lines = [
-        "# Raon-1-nano-npu v3.0.0 (`RAON_GAME_MODE=1`) 실전 RPG 스케일 검증 리포트",
+        "# Raon-1-nano-npu v0.3.0 (`RAON_GAME_MODE=1`) 실전 RPG 스케일 검증 리포트",
         "",
         f"- **UTF-8 깨짐(`U+FFFD`) 총 발생 건수:** **`{tot_utf8}`건**",
         "",

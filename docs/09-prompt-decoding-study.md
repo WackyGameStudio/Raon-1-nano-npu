@@ -1,6 +1,6 @@
 # 게임 AI용 프롬프트 구조 · 디코딩 파라미터 · 에이전트형 툴 콜링 실증 연구 보고서
 
-본 문서는 `Raon-1-nano-npu v3.0.0` (`3.1B`, `RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`, `Stride=512`)를 실제 게임 NPC 대화, 성격·말투 유지, 다중 제약 전략 지시, 긴급 전투 콜아웃, **동료 NPC 에이전트형 멀티스텝 툴 콜링(소지품 조회 → 대체재/부재 판별 → 제안·확인 → 실행)**에 투입할 때 **프롬프트 설계와 디코딩 수치(`temperature`, `top_p`, `min_p`, `presence_penalty`, `think`, `tools` Grammar)**가 품질과 NPU MTP 속도에 미치는 인과 효과를 통제 실험으로 규명한 보고서입니다.
+본 문서는 `Raon-1-nano-npu v0.3.0` (`3.1B`, `RAON_GAME_MODE=1`, `PrefixCache=2048 MiB`, `Stride=512`)를 실제 게임 NPC 대화, 성격·말투 유지, 다중 제약 전략 지시, 긴급 전투 콜아웃, **동료 NPC 에이전트형 멀티스텝 툴 콜링(소지품 조회 → 대체재/부재 판별 → 제안·확인 → 실행)**에 투입할 때 **프롬프트 설계와 디코딩 수치(`temperature`, `top_p`, `min_p`, `presence_penalty`, `think`, `tools` Grammar)**가 품질과 NPU MTP 속도에 미치는 인과 효과를 통제 실험으로 규명한 보고서입니다.
 
 ---
 
@@ -14,7 +14,7 @@
 - **RQ5 (성격 · 말투 유지력):** 군인(`~합니다`)·노학자(`~하옵니다`)·뒷골목(`~군/~지`)·상인(`~양반/~이지요`)·오만한 귀족(`~느냐/~라`) 5대 아키타입에서 `0-shot` vs `3-shot`과 OOC(설정 이탈) 압박 저항력은 어떻게 달라지는가?
 
 ### 1.2 실험 통제 및 홀드아웃 설계 ([common.py](../scripts/study_decoding/common.py))
-- **런타임 고정:** `flm.exe v3.0.0` (`RAON_GAME_MODE=1`, `--ctx-len 65536`, `PrefixCache=2048 MiB`, `Stride=512`, `mtp=on(k=1)`), 사전 `warm_prefix()` 후 측정.
+- **런타임 고정:** `flm.exe` (`Raon-1-nano-npu v0.3.0`, `RAON_GAME_MODE=1`, `--ctx-len 65536`, `PrefixCache=2048 MiB`, `Stride=512`, `mtp=on(k=1)`), 사전 `warm_prefix()` 후 측정.
 - **미관측(Held-Out) 아키타입 5종:** 기존 `demo_rpg/`(`엘라라`/`테오`) 과적합을 배제하기 위해 **신규 캐릭터 5명**(`하르트`, `알베르트`, `닉스`, `마르코`, `말라코르`)과 신규 시나리오(`S1~S7`, `T1a~e`, `T2`, `T3`, `T4a/b`)로만 평가.
 - **반복 시드 & 통계 검증:** 확률적 셀(`T > 0`)은 FLM `seed` 복수 반복(`3 seeds` in Phase 1/2, `2 seeds` in Phase 3), 1,000회 부트스트랩 95% 신뢰구간([analyze_results.py](../scripts/study_decoding/analyze_results.py)) 및 실패 원문 전수 감사를 병행.
 - **총 실측 데이터 규모:** Phase 0 스모크 + **Phase 1 `594`턴** + **Phase 2 `864`턴** + **Phase 3 `308` 멀티스텝 에피소드** (전체 출력 **UTF-8 깨짐 `0건`**).
@@ -128,7 +128,7 @@
 
 ---
 
-## 6. 최종 권장 가이드: `Raon-1-nano-npu v3.0.0` 게임 AI 워크로드별 프리셋
+## 6. 최종 권장 가이드: `Raon-1-nano-npu v0.3.0` 게임 AI 워크로드별 프리셋
 
 | 게임 AI 역할 | `temperature` | 컷오프 / 페널티 | `think` | `tools` / 프롬프트 설계 핵심 | 실측 기대 성능 |
 |---|---:|---|---|---|---:|
