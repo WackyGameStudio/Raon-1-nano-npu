@@ -434,7 +434,7 @@ class GameWorldEngine:
                 {"role": "assistant", "content": f"추론 요약:\n{rs1[-2000:]}"},
                 {
                     "role": "user",
-                    "content": "추론을 멈추고 지금 즉시 NPC로서 짧은 한국어 대사 1문장과 필요한 <tool_call>을 출력하세요.",
+                    "content": "추론을 멈추고 즉시 짧은 한국어 대사 1문장과 필요한 경우에만 <tool_call>을 출력하세요.",
                 },
             ]
             resp2, wall2 = self._call_flm(
@@ -526,10 +526,9 @@ class GameWorldEngine:
         src_name = NPCS[source_npc_id]["name"]
         src_faction = FACTIONS[NPCS[source_npc_id]["faction"]]["name"]
         prompt = (
-            f"게임 내 백그라운드 소문 요약기다.\n"
+            f"[작업] 아래 사건을 타 지역 NPC가 전해 들을 수 있는 공개 소문 1문장(한국어)으로 요약하라.\n"
             f"원본 사건(목격자: {src_name} / {src_faction}): {event_text}\n"
-            "타 지역 NPC가 전해 들을 수 있는 공개 소문 한 문장만 간결히 작성하라. "
-            "(비공개 진영 암호나 추측은 절대 넣지 마라.)"
+            "금지: 비공개 진영 암호·추측·부연 설명 금지."
         )
         resp, wall_s = self._call_flm(
             [{"role": "user", "content": prompt}],

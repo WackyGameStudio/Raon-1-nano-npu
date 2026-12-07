@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Raon-1-nano (1.53B Active) NPU 적합성 · 역량 쇼케이스 스튜디오</title>
+  <style>
+    :root {
+      --bg-root: #0b111b;
+      --bg-panel: #111a28;
+      --bg-card: #162234;
+      --bg-card-alt: #0f1724;
+      --border: #25344d;
+      --border-strong: #344a6d;
+      --text: #e6edf7;
+      --text-muted: #93a6c2;
+      --text-dim: #6c809e;
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --emerald: #34d399;
+      --emerald-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --font-sans: "Pretendard", "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-root);
+      color: var(--text);
+      font-family: var(--font-sans);
+      min-height: 100vh;
+    }
+
+    /* Top Global Studio Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: rgba(11, 17, 27, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-dim);
+    }
+    .dot.online { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .dot.offline { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn-ghost:hover { background: var(--bg-card); border-color: var(--cyan); }
+
+    /* Shell Layout */
+    .shell {
+      display: grid;
+      grid-template-columns: 276px minmax(0, 1fr);
+      min-height: calc(100vh - 110px);
+    }
+
+    .sidebar {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      padding: 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .nav-section-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      padding: 8px 10px 4px;
+    }
+
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text);
+    }
+    .nav-btn.active {
+      background: var(--cyan-soft);
+      color: var(--text);
+      border-color: rgba(56, 189, 248, 0.4);
+    }
+    .nav-code {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-dim);
+    }
+
+    .main {
+      padding: 22px 26px 40px;
+      max-width: 1320px;
+      width: 100%;
+    }
+
+    /* Common Cards & Badges */
+    .hero-card {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.09), rgba(52, 211, 153, 0.06));
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 20px 22px;
+      margin-bottom: 20px;
+    }
+    .hero-card h1 {
+      margin: 0 0 8px;
+      font-size: 21px;
+      letter-spacing: -0.02em;
+    }
+    .hero-card p {
+      margin: 0;
+      color: var(--text-muted);
+      line-height: 1.55;
+      font-size: 14px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .badge.optimal { background: var(--emerald-soft); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.35); }
+    .badge.conditional { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .badge.avoid { background: var(--rose-soft); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.35); }
+    .badge.info { background: var(--cyan-soft); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .card-alt {
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--text-muted); }
+    .dim { color: var(--text-dim); }
+    .small { font-size: 12px; }
+
+    .param-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .param-pill {
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border);
+      color: var(--cyan);
+    }
+
+    /* Presets & Form Controls */
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 12px 0 16px;
+    }
+    .preset-chip {
+      padding: 8px 13px;
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .preset-chip:hover { border-color: var(--cyan); background: var(--cyan-soft); }
+    .preset-chip.active { border-color: var(--cyan); background: var(--cyan-soft); color: var(--cyan); }
+
+    /* Beginner-friendly Experiment Guide & Glossary */
+    .guide-card {
+      background: rgba(15, 23, 36, 0.92);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-left: 4px solid var(--cyan);
+      border-radius: 10px;
+      padding: 13px 16px;
+      margin: 12px 0 16px;
+      display: grid;
+      gap: 8px;
+    }
+    .guide-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--cyan);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .guide-row {
+      display: grid;
+      grid-template-columns: 165px minmax(0, 1fr);
+      gap: 10px;
+      font-size: 13px;
+      line-height: 1.55;
+      align-items: start;
+    }
+    .guide-key {
+      font-weight: 700;
+      color: var(--text);
+      font-size: 12.5px;
+    }
+    .guide-val {
+      color: var(--text-muted);
+    }
+    .guide-warning {
+      margin-top: 4px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: var(--rose-soft);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      color: #fecdd3;
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .glossary-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 8px;
+    }
+    .glossary-pill {
+      padding: 4px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      background: rgba(52, 211, 153, 0.08);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      color: #a7f3d0;
+    }
+    .glossary-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    @media (max-width: 720px) {
+      .guide-row { grid-template-columns: 1fr; gap: 3px; }
+      .glossary-grid { grid-template-columns: 1fr; }
+    }
+
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 6px;
+    }
+    .toggle-chip {
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card-alt);
+      color: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .toggle-chip.selected {
+      background: var(--emerald-soft);
+      border-color: var(--emerald);
+      color: var(--emerald);
+    }
+
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    textarea, input[type="text"], select {
+      width: 100%;
+      background: var(--bg-root);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    textarea:focus, input[type="text"]:focus, select:focus {
+      outline: none;
+      border-color: var(--cyan);
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 9px;
+      border: none;
+      background: linear-gradient(135deg, #0ea5e9, #0284c7);
+      color: #ffffff;
+      font-size: 13.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: filter 0.15s, transform 0.1s;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-primary:disabled { opacity: 0.55; cursor: wait; }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 15px;
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-secondary:hover:not(:disabled) { border-color: var(--cyan); }
+
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .result-box {
+      margin-top: 18px;
+    }
+
+    .output-text {
+      white-space: pre-wrap;
+      line-height: 1.62;
+      font-size: 14.5px;
+      color: var(--text);
+      margin: 8px 0;
+    }
+
+    .metrics-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+
+    mark.evidence {
+      background: rgba(52, 211, 153, 0.22);
+      color: #a7f3d0;
+      padding: 1px 4px;
+      border-radius: 4px;
+      border: 1px solid rgba(52, 211, 153, 0.4);
+    }
+
+    pre.code-block {
+      background: var(--bg-root);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-x: auto;
+      color: #cbd5e1;
+      margin: 8px 0 0;
+    }
+
+    details {
+      margin-top: 8px;
+      background: var(--bg-root);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--cyan);
+      font-family: var(--font-mono);
+    }
+
+    /* Bottom Live Telemetry Bar */
+    .telemetry-footer {
+      border-top: 1px solid var(--border);
+      background: var(--bg-panel);
+      padding: 12px 20px;
+      font-size: 12px;
+    }
+    .telemetry-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .telemetry-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    .checkbox-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    @media (max-width: 1024px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--border); }
+      .nav-section-label { width: 100%; }
+      .nav-btn { width: auto; }
+      .grid-3, .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">DEMO 2 · NPU STUDIO</span>
+      <div>
+        <div class="brand-title">Raon-1-nano 역량 · 적합성 스튜디오</div>
+        <div class="brand-sub" id="modelSpecLine">Total 3.13B (1.60B PLE + 1.53B Active) · Q4NX · AMD XDNA 2 NPU</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="status-pill" id="flmStatusPill">
+        <span class="dot" id="flmDot"></span>
+        <span id="flmStatusText">FLM 확인 중...</span>
+      </span>
+      <span class="status-pill">실행 기록: <strong id="runCountBadge">0</strong>건</span>
+      <a class="btn-ghost" href="/api/studio/export?format=md" download="raon_showcase_report.md">리포트 (.md)</a>
+      <a class="btn-ghost" href="/api/studio/export?format=json" download="raon_showcase_report.json">데이터 (.json)</a>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar" id="sidebarNav">
+      <div class="nav-section-label">Overview</div>
+      <button class="nav-btn active" data-view="overview" id="nav-overview">
+        <span>🧭 전체 적합도 맵</span>
+        <span class="nav-code">6대 분야</span>
+      </button>
+
+      <div class="nav-section-label">Workstations</div>
+      <button class="nav-btn" data-view="ws1" id="nav-ws1">
+        <span>🟢 1. 마이크로 카피</span>
+        <span class="nav-code">U3 · 0.5s</span>
+      </button>
+      <button class="nav-btn" data-view="ws2" id="nav-ws2">
+        <span>🟢 2. 비트 리라이터</span>
+        <span class="nav-code">U2 · 0.9s</span>
+      </button>
+      <button class="nav-btn" data-view="ws3" id="nav-ws3">
+        <span>🟢 3. 미니 RAG · 요약</span>
+        <span class="nav-code">U6 · 0.8s</span>
+      </button>
+      <button class="nav-btn" data-view="ws4" id="nav-ws4">
+        <span>🟢 4. 스코핑 툴 에이전트</span>
+        <span class="nav-code">U5 · 3s</span>
+      </button>
+      <button class="nav-btn" data-view="ws5" id="nav-ws5">
+        <span>🟡 5. 의도 · JSON 분류</span>
+        <span class="nav-code">U4 · A/B</span>
+      </button>
+      <button class="nav-btn" data-view="ws6" id="nav-ws6">
+        <span>🔴 6. 한계 체험 A/B Lab</span>
+        <span class="nav-code">C1/C2</span>
+      </button>
+
+      <div class="nav-section-label">Architecture Guide</div>
+      <button class="nav-btn" data-view="advisor" id="nav-advisor">
+        <span>🛠️ 내 서비스 적합도 진단</span>
+        <span class="nav-code">Wizard</span>
+      </button>
+    </nav>
+
+    <main class="main" id="mainWorkspace">
+      <div class="card">스튜디오 메타데이터를 불러오는 중...</div>
+    </main>
+  </div>
+
+  <footer class="telemetry-footer">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>실시간 NPU 실행 텔레메트리 로그</strong>
+      <span class="dim small mono">PrefixCache · TTFT · Wall Time</span>
+    </div>
+    <div class="telemetry-list" id="telemetryList">
+      <span class="dim">아직 실행된 테스트가 없습니다. 각 워크스테이션의 프리셋을 선택해 직접 실행해보세요.</span>
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
