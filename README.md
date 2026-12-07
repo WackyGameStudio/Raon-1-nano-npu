@@ -247,44 +247,16 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 
 ---
 
-## 실전 게임 NPC 샌드박스 데모 및 검증 (`4K ~ 12K`)
+## 공식 인터랙티브 데모 (2-트랙)
 
-`RAON_GAME_MODE=1` + `PrefixTreeCache`(`2048 MiB`, `Stride=512`) 기반 **3대 진영 · 6명 NPC · 시간순 장기기억(`4K`/`8K`/`12K`) · 백그라운드 소문 전파 · `<tool_call>` 상태 연동** 실전 RPG 검증 워크벤치를 `demo/`에 구현하고 실기 검증을 완료했습니다. 자세한 설계·스크린샷·이슈 분석은 [07-game-rpg-demo-validation.md](docs/07-game-rpg-demo-validation.md)를 참고하세요.
+### 데모 1: 비게임 `Raon-1-nano` NPU 적합성 · 역량 쇼케이스 스튜디오 (`demo_showcase/`)
 
-![에텔가드 연대기 8K RPG 샌드박스 웹 UI](docs/images/rpg-demo-sandbox-8k.png)
+게임 형식을 완전히 벗어나 **`Raon-1-nano (1.53B 활성)` 모델이 어떤 실무 작업에서 가장 강하고 어떤 영역이 한계인지**를 6대 워크스테이션과 **초보자용 실험 가이드 · 실제 전송 프롬프트 미리보기 · 아키텍처 진단 위자드**로 직접 테스트하는 대표 기술 스튜디오입니다 ([설계서](docs/12-demo2-capability-showcase-design.md)).
 
-- **재방문 TTFT 가속 (`PrefixTreeCache`):** `4K` **`1.30 s` (`4.49x`)**, `8K` **`1.45 s` (`8.00x`)**, `12K` **`2.55 s` (`8.18x`)** (평균 Decode `4K 24.56` / `8K 19.53` / `12K 13.56 tok/s`)
-- **장기기억 · 기밀 격리 · 전투 응답:** `8K` & `12K` Early/Mid/Late 회상 **`100.0%` (`6/6`)**, 타 진영 기밀 누출 **`0/6 (0.0%)`**, Zone Pre-Warm 후 `think=false` 전투 콜아웃 **`1.26 ~ 2.40 s`**, 하이브리드 기억 압축 보존 **`100.0%` (`5/5`)**, UTF-8 깨짐 **`0건`**
-
-```powershell
-# 실전 RPG 웹 데모 원클릭 실행 (http://127.0.0.1:8080)
-.\demo\run_demo.ps1 -Scale 8k
-```
-
-### 플레이 가능한 CRPG 미니게임 · AI 시스템 실험실 (`demo_rpg/` — 1순위 아키텍처 반영)
-
-기존 `demo/`를 유지한 상태에서, **3대 국가 · 6개 지역 · 7명 NPC**로 구성된 5막(`Act I~V`) 메인 퀘스트와 3종 멀티 엔딩(`질서` · `그림자` · `균형`)을 **대륙 지도 → 동적 선택지·행동 카드(`U2`) → 즉석 바크 토스트(`U3`) → 2단계 안전 도구(`R1`/`R2`) → 듀얼 액터 합동 회의(`R6`)** 로 플레이하는 CRPG 데모 **`demo_rpg/`** 입니다. 초기 검증 결과([08-playable-story-rpg-demo.md](docs/08-playable-story-rpg-demo.md))에 더해, [11-model-capability-and-optimal-direction.md](docs/11-model-capability-and-optimal-direction.md) 및 [13-persona-role-prompting-study.md](docs/13-persona-role-prompting-study.md)에서 검증된 **1순위 경량(`<=150 tok`) 무역할·선언형 프롬프트 아키텍처**로 고도화했습니다.
-
-![에텔가드: 붉은 달의 7일 대륙 지도](docs/images/story-rpg-world-map.png)
-![CRPG R1 Read-Gate v2 2단계 물약·도구 핸드오버](docs/images/demo-rpg-v3-r1-handover.png)
-![CRPG 5탭 AI 연구실 및 R6 듀얼 액터 그룹 챗](docs/images/demo-rpg-v3-group-lab.png)
-
-- **행동 카드(`U2`) + 즉석 반응(`U3`) + 경량 자유 대화:** 행동 카드(`U2`, `think=False`) **`0.85~1.17 s`**, 현장 조우·치유 즉석 바크(`U3`) **`TTFT 0.168~0.239 s` (`Wall 0.239~0.603 s`)**, 3턴 연쇄 비꼼·화제 전환 도발 시 오프너/로어 반복 **`0%`**, 그룹 챗(`R6`) 화체 이염 **`0건`**
-- **2단계 Read-Gate(`R1`) & 순차 상점 툴(`R2`):** `get_inventory` 선행 조회 → `hp_potion` 부재 시 대체품(`dried_herb_bread`) 제안 → 수락 시 `give_item` 실행, `buy_item` + `sell_item` 복합 매매 순차 분해, `quest_item=true` 고대 인장 판매·양도 **`100%` 안전 거절** (`scripts/verify_demo_rpg_v3.py` 6/6 전 항목 통과)
-
-```powershell
-# CRPG 미니게임 & 5탭 AI 시스템 실험실 원클릭 실행 (http://127.0.0.1:8090)
-.\demo_rpg\run_rpg.ps1
-```
-
-### 데모 2: 비게임 `Raon-1-nano` NPU 적합성 · 역량 쇼케이스 스튜디오 (`demo_showcase/`)
-
-게임 형식을 완전히 벗어나 **`Raon-1-nano (1.53B 활성)` 모델이 어떤 실무 작업에서 가장 강하고 어떤 영역이 한계인지**를 6대 워크스테이션과 **초보자용 실험 가이드 · 실제 전송 프롬프트 미리보기 · 아키텍처 진단 위자드**로 직접 테스트하는 기술 스튜디오입니다 ([설계서](docs/12-demo2-capability-showcase-design.md)).
-
-![데모 2 적합성 맵 및 1분 AI 용어 가이드](docs/images/demo2-showcase-overview.png)
-![데모 2 WS4 스코핑 도구 에이전트 R2 순차 실행 트레이스](docs/images/demo2-showcase-ws4-tools.png)
-![데모 2 WS6 한계 체험 및 프롬프트 다이어트 A/B Lab](docs/images/demo2-showcase-ws6-ab.png)
-![데모 2 내 서비스 적합도 진단 위자드](docs/images/demo2-showcase-advisor.png)
+![데모 1 적합성 맵 및 1분 AI 용어 가이드](docs/images/demo2-showcase-overview.png)
+![데모 1 WS4 스코핑 도구 에이전트 R2 순차 실행 트레이스](docs/images/demo2-showcase-ws4-tools.png)
+![데모 1 WS6 한계 체험 및 프롬프트 다이어트 A/B Lab](docs/images/demo2-showcase-ws6-ab.png)
+![데모 1 내 서비스 적합도 진단 위자드](docs/images/demo2-showcase-advisor.png)
 
 | 워크스테이션 | 적합도 | 실측 지연 / 결과 | 다크 스튜디오 체험 기능 (`24`종 실전 프리셋) |
 |---|:---:|---|---|
@@ -296,8 +268,25 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 | **6. 한계 체험실 & 프롬프트 다이어트 (`C1/C2`)** | 🔴 비권장 | **`TTFT 16~19x` 가속 (`프롬프트 97% 절감`)** | `1.8K + think=True` 스텁/이탈 vs `100 tok + think=False` · `S4` 4중 제약 · `R5` OOC 탈옥 · `3.5K` 드리프트 |
 
 ```powershell
-# 데모 2 역량·적합성 쇼케이스 스튜디오 원클릭 실행 (http://127.0.0.1:8092)
+# 데모 1 역량·적합성 쇼케이스 스튜디오 원클릭 실행 (http://127.0.0.1:8092)
 .\demo_showcase\run_showcase.ps1
+```
+
+### 데모 2: `RAON_GAME_MODE=1` · `PrefixTreeCache` CRPG 레퍼런스 (`demo_rpg/`)
+
+`RAON_GAME_MODE=1`(Zen 5c E-코어 격리) + `PrefixTreeCache`(`2048 MiB`, `Stride=512`)를 실제 멀티-엔티티 게임 루프에 통합한 CRPG 미니게임 & 5탭 AI 시스템 실험실입니다. **3대 국가 · 6개 지역 · 7명 NPC**로 구성된 5막(`Act I~V`) 메인 퀘스트와 3종 멀티 엔딩(`질서` · `그림자` · `균형`)을 **대륙 지도 → 동적 선택지·행동 카드(`U2`) → 즉석 바크 토스트(`U3`) → 2단계 안전 도구(`R1`/`R2`) → 듀얼 액터 합동 회의(`R6`)** 로 플레이하며, [11-model-capability-and-optimal-direction.md](docs/11-model-capability-and-optimal-direction.md) 및 [13-persona-role-prompting-study.md](docs/13-persona-role-prompting-study.md)에서 검증된 **1순위 경량(`<=150 tok`) 무역할·선언형 프롬프트 아키텍처**를 적용했습니다 ([설계 및 검증 보고서](docs/08-playable-story-rpg-demo.md)).
+
+![에텔가드: 붉은 달의 7일 대륙 지도](docs/images/story-rpg-world-map.png)
+![CRPG R1 Read-Gate v2 2단계 물약·도구 핸드오버](docs/images/demo-rpg-v3-r1-handover.png)
+![CRPG 5탭 AI 연구실 및 R6 듀얼 액터 그룹 챗](docs/images/demo-rpg-v3-group-lab.png)
+
+- **행동 카드(`U2`) + 즉석 반응(`U3`) + 경량 자유 대화:** 행동 카드(`U2`, `think=False`) **`0.85~1.17 s`**, 현장 조우·치유 즉석 바크(`U3`) **`TTFT 0.168~0.239 s` (`Wall 0.239~0.603 s`)**, 3턴 연쇄 비꼼·화제 전환 도발 시 오프너/로어 반복 **`0%`**, 그룹 챗(`R6`) 화체 이염 **`0건`**
+- **2단계 Read-Gate(`R1`) & 순차 상점 툴(`R2`):** `get_inventory` 선행 조회 → `hp_potion` 부재 시 대체품(`dried_herb_bread`) 제안 → 수락 시 `give_item` 실행, `buy_item` + `sell_item` 복합 매매 순차 분해, `quest_item=true` 고대 인장 판매·양도 **`100%` 안전 거절** (`scripts/verify_demo_rpg_v3.py` 6/6 전 항목 통과)
+- *(참고: 초기 `4K/8K/12K` 컨텍스트 6축 스트레스 및 Prefix Tree 재방문 `8.18x` TTFT 가속 실측 기록은 [07-game-rpg-demo-validation.md](docs/07-game-rpg-demo-validation.md)에 보존되어 있습니다.)*
+
+```powershell
+# 데모 2 CRPG 미니게임 & 5탭 AI 시스템 실험실 원클릭 실행 (http://127.0.0.1:8090)
+.\demo_rpg\run_rpg.ps1
 ```
 
 ### 1.53B 활성 모델 역량 진단 · 프롬프트 & 페르소나 실증 연구 (`docs/09` ~ `docs/13`)
@@ -309,7 +298,7 @@ curl http://127.0.0.1:52629/v1/chat/completions \
 | [09-prompt-decoding-study.md](docs/09-prompt-decoding-study.md) | 프롬프트·디코딩·말투 스윕 (`S1~S5`) | `think=False` 단문/바크 최적, `T=0.15` 전략 준수, `T=0.0 + enum` 툴 호출 안정화 |
 | [10-advanced-game-ai-research.md](docs/10-advanced-game-ai-research.md) | 심화 게임 AI 6대 트랙 (`R1~R6`) | `482`행 전 트랙 완료: Read-Gate v2, 순차 상점 분해, `recency_anchor` 화체 방어, `11.8K NIAH 100%` |
 | [11-model-capability-and-optimal-direction.md](docs/11-model-capability-and-optimal-direction.md) | `1.53B` 한계 정밀 진단 (`C1~C3`) | Heavy 1.8K 설정 80% 반복 → `<=150 tok` **0%** (`0.12~0.16 s`), `think=True` 자유대화 `'We need.'` 스텁 규명 |
-| [12-demo2-capability-showcase-design.md](docs/12-demo2-capability-showcase-design.md) | 데모 2 스튜디오 설계서 | 비게임 비즈니스·CS·에이전트·개발 도메인 `24`종 프리셋 및 아키텍처 위자드 정의 |
+| [12-demo2-capability-showcase-design.md](docs/12-demo2-capability-showcase-design.md) | 데모 1 쇼케이스 스튜디오 설계서 | 비게임 비즈니스·CS·에이전트·개발 도메인 `24`종 프리셋 및 아키텍처 위자드 정의 |
 | [13-persona-role-prompting-study.md](docs/13-persona-role-prompting-study.md) | **`"너는 ~ 에이전트다"` 역할 프롬프트 실증** | **도구 호출 시 역할 제거 + 긍정/부정 경계(`P3`)로 `<think>` `-41.5%`, 미등록 거절 `3.5배` 단축(`13.29 s → 3.81 s`); 말투는 역할 단독(`S1` 실패) 대신 명시적 어미 제약(`S2`) 필수** |
 
 ---
@@ -346,13 +335,12 @@ Raon-1-nano-npu/
 │                                          # `eval_mtp_acceptance.py`, `npc_budget_bench.py`), 배포(`publish_hf_model.py`,
 │                                          # `run_server.ps1`, `package_release.ps1`), 검증(`verify_demo_rpg_v2/v3.py`, `verify_demo_showcase.py`),
 │                                          # AI 연구(`study_decoding/`, `study_advanced/`, `study_capability_fit/`, `study_role_prompting/`)
-├── demo/                                  # 실전 4-Tier RPG 샌드박스 웹 데모 및 6축 스트레스 검증기
-│   ├── world_data.py                      #   3진영·6NPC 4K/8K/12K 장기기억 및 기밀·기억 프로브
-│   ├── engine.py                          #   Zone Pre-Warm·하이브리드 팩트 원장·<tool_call>·소문 오케스트레이터
-│   ├── run_stress_suite.py                #   6축 실전 스케일 자동 검증 스위트
-│   ├── server.py & static/index.html      #   2탭 RPG 플레이 & 대시보드 웹 UI
-│   └── run_demo.ps1                       #   GameMode FLM + 웹 데모 원클릭 런처
-├── demo_rpg/                              # 1순위 아키텍처 기반 CRPG 데모 (선택지·행동 카드 U2 + 즉석 반응 U3 + 경량 U5 툴)
+├── demo_showcase/                         # 데모 1: 비게임 Raon-1-nano NPU 적합성·역량 쇼케이스 스튜디오
+│   ├── studio_presets.py                  #   6대 워크스테이션(U3·U2·U6·U5·U4·C1/C2) · 실전 프리셋 24종 · 적합도 위자드
+│   ├── studio_engine.py                   #   FLM 실시간 NPU 실행 엔진 · R1/R2 툴 추적 · 10 vs 4 분류 & 한계 A/B 실험
+│   ├── server.py & static/                #   다크 엔지니어링 스튜디오 웹 UI · A/B 나란히 비교 · 텔레메트리 내보내기
+│   └── run_showcase.ps1                   #   GameMode FLM + 쇼케이스 스튜디오 원클릭 런처
+├── demo_rpg/                              # 데모 2: 1순위 아키텍처 기반 CRPG 레퍼런스 (U2 + U3 + R1/R2 + R6)
 │   ├── world_blueprint.py                 #   3국가·6지역·7NPC·5막 메인 퀘스트·3엔딩·관점 소문 규칙
 │   ├── game_data.py                       #   실물 아이템(소비/전술/귀속/잡화)·3개 상점·5대 CRPG 현장 조우·4대 합동 회의
 │   ├── story_beats.py                     #   <=150토큰 경량 페르소나 · 동적 선택지/행동 카드(U2) · 즉석 반응(U3) 프롬프트
@@ -360,11 +348,6 @@ Raon-1-nano-npu/
 │   ├── story_engine.py                    #   생존 스탯(HP/MP/7일)·R4 우선규칙·R5 <=4K 롤링 요약·R6 듀얼액터 그룹챗
 │   ├── server.py & static/                #   CRPG 행동 카드 그리드 · U3 바크 토스트 · 상점/조우 모달 · 5탭 AI 연구실
 │   └── run_rpg.ps1                        #   GameMode FLM + CRPG 데모 원클릭 런처
-├── demo_showcase/                         # 데모 2: 비게임 Raon-1-nano NPU 적합성·역량 쇼케이스 스튜디오
-│   ├── studio_presets.py                  #   6대 워크스테이션(U3·U2·U6·U5·U4·C1/C2) · 실전 프리셋 24종 · 적합도 위자드
-│   ├── studio_engine.py                   #   FLM 실시간 NPU 실행 엔진 · R1/R2 툴 추적 · 10 vs 4 분류 & 한계 A/B 실험
-│   ├── server.py & static/                #   다크 엔지니어링 스튜디오 웹 UI · A/B 나란히 비교 · 텔레메트리 내보내기
-│   └── run_showcase.ps1                   #   GameMode FLM + 쇼케이스 스튜디오 원클릭 런처
 ├── tests/
 │   └── test_raon_core.cpp                 # C++ 정합성·체크포인트·MTP·스트레스·벤치마크 스위트
 └── docs/
@@ -379,7 +362,7 @@ Raon-1-nano-npu/
     ├── 09-prompt-decoding-study.md        # 프롬프트 · 디코딩 · 말투 · 에이전트형 툴 콜링 실증 연구 보고서
     ├── 10-advanced-game-ai-research.md    # 심화 게임 AI 6대 트랙(R1~R6: Read-Gate v2·복합툴·화체방어·성격충돌·12K·멀티NPC) 연구 보고서
     ├── 11-model-capability-and-optimal-direction.md # 1.53B 활성 한계 정밀 진단(C1~C3) 및 최적 게임 AI 활용 방향 보고서
-    ├── 12-demo2-capability-showcase-design.md # 데모 2: 비게임 Raon-1-nano NPU 적합성·역량 쇼케이스 스튜디오 설계서
+    ├── 12-demo2-capability-showcase-design.md # 데모 1: 비게임 Raon-1-nano NPU 적합성·역량 쇼케이스 스튜디오 설계서
     ├── 13-persona-role-prompting-study.md # "너는 ~다" 역할 지정 vs 무역할·경계조건 프롬프트 실증 분석
     └── images/                            # 웹 데모 · CRPG · 쇼케이스 스튜디오 실측 스크린샷 12종
 ```

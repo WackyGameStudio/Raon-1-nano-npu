@@ -1,4 +1,4 @@
-"""FLM Execution Engine for Demo 2: Raon-1-nano (1.53B Active) NPU Capability & Fit Studio."""
+"""FLM Execution Engine for Demo 1: Raon-1-nano (1.53B Active) NPU Capability & Fit Studio."""
 
 from __future__ import annotations
 

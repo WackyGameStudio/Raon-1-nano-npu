@@ -91,9 +91,8 @@ Because `Raon-1-nano` uses **`1.53B` active weights**, prompting style matters s
 
 ## Interactive Demos & Toolkits (on GitHub)
 
-1. **[`demo_showcase/` (Demo 2 — Non-Game NPU Capability & Fit Studio)](https://github.com/WackyGameStudio/Raon-1-nano-npu/tree/main/demo_showcase):** Interactive engineering workbench across all 6 capability areas (`U3`, `U2`, `U6`, `U5`, `U4`, `C1/C2`) with `24` business/CS/agent presets, beginner guides, A/B limit lab, and Architecture Advisor (`.\\demo_showcase\\run_showcase.ps1`).
-2. **[`demo_rpg/` (CRPG Mini-Game & 5-Tab AI System Lab)](https://github.com/WackyGameStudio/Raon-1-nano-npu/tree/main/demo_rpg):** Full 5-Act story RPG built on the `U2` Action Card + `U3` Bark + `R1/R2` Scoped Tool + `R6` Dual-Actor Group Chat architecture (`.\\demo_rpg\\run_rpg.ps1`).
-3. **[`demo/` (4K / 8K / 12K Long-Context RPG Benchmark Sandbox)](https://github.com/WackyGameStudio/Raon-1-nano-npu/tree/main/demo):** Multi-faction Prefix Tree Cache & 6-axis stress verification suite (`.\\demo\\run_demo.ps1`).
+1. **[`demo_showcase/` (Demo 1 — Non-Game NPU Capability & Fit Studio)](https://github.com/WackyGameStudio/Raon-1-nano-npu/tree/main/demo_showcase):** Interactive engineering workbench across all 6 capability areas (`U3`, `U2`, `U6`, `U5`, `U4`, `C1/C2`) with `24` business/CS/agent presets, beginner guides, A/B limit lab, and Architecture Advisor (`.\\demo_showcase\\run_showcase.ps1`).
+2. **[`demo_rpg/` (Demo 2 — `RAON_GAME_MODE=1` & `PrefixTreeCache` CRPG Reference)](https://github.com/WackyGameStudio/Raon-1-nano-npu/tree/main/demo_rpg):** Full 5-Act story RPG built on the `U2` Action Card + `U3` Bark + `R1/R2` Scoped Tool + `R6` Dual-Actor Group Chat architecture (`.\\demo_rpg\\run_rpg.ps1`).
 
 ---
 

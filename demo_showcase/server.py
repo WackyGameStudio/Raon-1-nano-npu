@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP server for Demo 2: Raon-1-nano NPU Capability & Fit Studio."""
+"""Zero-dependency HTTP server for Demo 1: Raon-1-nano NPU Capability & Fit Studio."""
 
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ def make_handler(engine: StudioEngine):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Raon-1-nano NPU Capability & Fit Studio Server (Demo 2)")
+    parser = argparse.ArgumentParser(description="Raon-1-nano NPU Capability & Fit Studio Server (Demo 1)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8092)
     parser.add_argument("--flm-endpoint", default="http://127.0.0.1:52631/v1/chat/completions")

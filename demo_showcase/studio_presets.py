@@ -1,4 +1,4 @@
-"""Presets, Suitability Metadata, Scoped Non-Game Sandbox Tools, and Architecture Advisor for Demo 2."""
+"""Presets, Suitability Metadata, Scoped Non-Game Sandbox Tools, and Architecture Advisor for Demo 1."""
 
 from __future__ import annotations
 
@@ -382,7 +382,7 @@ WORKSTATIONS: dict[str, dict[str, Any]] = {
                 "document": (
                     "[2026-12-07 온디바이스 NPU 주간 스프린트 회의]\n"
                     "참석: 박팀장, 이수진(런타임), 최민호(프론트)\n"
-                    "- 박팀장: 데모 2 스튜디오는 게임 요소를 완전히 빼고 실무 프리셋 위주로 이번 주 금요일까지 공개하자.\n"
+                    "- 박팀장: 쇼케이스 스튜디오는 게임 요소를 완전히 빼고 실무 프리셋 위주로 이번 주 금요일까지 공개하자.\n"
                     "- 이수진: PrefixCache=2048MiB, Stride=512 기본값으로 고정하니 연속 턴 TTFT가 0.15초대로 안정화되었다. "
                     "다만 tool call에서는 반드시 enum 필드를 넣어야 <think> 초과를 막을 수 있다. 금일 중 서버 스키마 점검 완료 예정.\n"
                     "- 최민호: 내일 오전까지 A/B 비교 패널과 텔레메트리 바 UI를 마감하고 브라우저 검증까지 끝내겠다."

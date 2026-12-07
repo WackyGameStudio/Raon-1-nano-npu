@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-click launcher for Demo 2: Raon-1-nano (1.53B Active) NPU Capability & Fit Studio.
+    One-click launcher for Demo 1: Raon-1-nano (1.53B Active) NPU Capability & Fit Studio.
 #>
 [CmdletBinding()]
 param(

@@ -2,6 +2,8 @@
 
 본 문서는 `Raon-1-nano-npu v0.3.0` (`RAON_GAME_MODE=1`, `Q4_K lm_head`, `k=1` 투명 MTP, `PrefixTreeCache`)를 **실제 상용 RPG 한 챕터 분량(`4K` / `8K` / `12K` 컨텍스트, 3대 진영 · 6명 NPC · 시간순 장기기억 · 소문 전파 · 도구 호출)** 환경에 투입해 검증한 아키텍처, 웹 워크벤치 스크린샷, 실측 6축 결과 및 실전 테스트로 발굴·수정한 엔지니어링 개선 내역을 정리합니다.
 
+> **참고 (아카이브 안내):** 본 문서의 초기 `4K~12K` 스트레스 샌드박스(`demo/`)에서 검증된 설계 교훈은 이후 **데모 1([`demo_showcase/`](../demo_showcase/))** 과 **데모 2([`demo_rpg/`](../demo_rpg/))** 로 통합·발전되었으며, 레거시 `demo/` 디렉터리는 저장소에서 은퇴(삭제)되었습니다. 본 문서는 당시 6축 검증 기록으로 보존합니다.
+
 ---
 
 ## 1. 실전 게임 4-Tier `PrefixTreeCache` 아키텍처 및 권장 프로파일
@@ -15,7 +17,7 @@
 | **Tier 2 (Sub-branch)** | NPC 페르소나 + 시간순 장기기억 일지 + 압축 기억 + Append-Only 소문 로그 | `4K` `~2.1K` / `8K` `~5.9K` / `12K` `~10.0K` | 대화 말미 Append-Only 누적 |
 | **Tier 3 (Leaf)** | 현재 시각/장소, 소지금, 활성 퀘스트, **구조화 팩트 원장**, 현재 플레이어 발화 | `~150 ~ 250 tok` | 매 턴 유저 메시지 말미에만 부착 |
 
-- **게임 권장 `flm.exe` 런타임 프로파일 ([run_demo.ps1](../demo/run_demo.ps1)):**
+- **게임 권장 `flm.exe` 런타임 프로파일 (아카이브된 `demo/run_demo.ps1` 기준):**
   - `RAON_GAME_MODE=1` (Zen 5c E-코어 `0xcccc`, `below_normal`, 전층 `decode_gemv`, `mla_decode=on(min_kv=2048)`)
   - `RAON_PREFIX_CACHE_MB=2048` (기본 `1024 MiB`는 노드당 `19.27 MiB + 7.875 KiB/delta` 기준 약 `15~18`명 수용 → `2048 MiB`로 확장 시 30명 이상 다중 NPC 도시 운용 여유)
   - `RAON_PREFIX_STRIDE=512` (기본 `1024` 대비 체크포인트 경계 손실 50% 완화)
@@ -24,7 +26,7 @@
 
 ## 2. 실전 웹 RPG 검증 워크벤치 (`demo/`) 및 스크린샷
 
-구현된 웹 워크벤치([server.py](../demo/server.py), [index.html](../demo/static/index.html))는 실제 게임 플레이 화면과 실시간 Raon NPU 텔레메트리(`TTFT`, `Decode tok/s`, `LCP 추정`, `<think>`, `<tool_call>`, `UTF-8 깨짐 카운터`) 및 6축 검증 대시보드를 통합 제공합니다.
+구현된 웹 워크벤치(당시 `demo/server.py`, `demo/static/index.html`)는 실제 게임 플레이 화면과 실시간 Raon NPU 텔레메트리(`TTFT`, `Decode tok/s`, `LCP 추정`, `<think>`, `<tool_call>`, `UTF-8 깨짐 카운터`) 및 6축 검증 대시보드를 통합 제공했습니다.
 
 ```powershell
 # 원클릭 실행 (GameMode FLM 서버 자동 기동 + http://127.0.0.1:8080 웹 UI)
@@ -48,7 +50,7 @@
 
 ## 3. 실전 스케일(`4K / 8K / 12K`) 6축 검증 실측 결과
 
-실제 `v0.3.0 GameMode` 라이브 서버(`--ctx-len 65536`, `prefix_cache_mb=2048`, `prefix_stride=512`, `mtp=on(k=1)`)에서 [run_stress_suite.py](../demo/run_stress_suite.py)를 실행한 결과입니다 (`artifacts/demo_stress/report.md`, `total_utf8_corrupt_count = 0`).
+실제 `v0.3.0 GameMode` 라이브 서버(`--ctx-len 65536`, `prefix_cache_mb=2048`, `prefix_stride=512`, `mtp=on(k=1)`)에서 `demo/run_stress_suite.py`를 실행한 결과입니다 (`artifacts/demo_stress/report.md`, `total_utf8_corrupt_count = 0`).
 
 ### 3.1 멀티-엔티티 `PrefixTreeCache` 전환 성능 (`Suite 1`)
 
@@ -87,7 +89,7 @@
    - **권장 구현:** 상용 게임 클라이언트에서는 시스템 프롬프트 텍스트 규칙에만 의존하지 말고 OpenAI 요청의 **`tools=[...]` 배열을 명시적으로 전달해 FLM 내장 Grammar Engine을 활성화**해야 `100%` 스키마 무결성을 보장할 수 있습니다(v0.3.0 클린룸 E2E에서 `tools` 배열 전달 시 정상 동작 확인 완료).
 4. **3.1B 자유 요약의 수치 망각(`40%`) → 하이브리드 구조화 팩트 원장(`100%`):**
    - `think=false` 일괄 요약만으로는 `'청동 부품 7개'`, `'해독제 4병'` 등 정확 수치가 쉽게 누락됩니다.
-   - **해결:** [engine.py](../demo/engine.py)의 `extract_structured_facts()` + `Tier 3 [구조화 기억 원장]`처럼 **정확한 수치·코드·아이템은 결정론적 원장으로 분리 고정**하고 서사 맥락만 LLM으로 압축해 **사실 보존율 `40% → 100%`**를 달성했습니다.
+   - **해결:** `demo/engine.py`의 `extract_structured_facts()` + `Tier 3 [구조화 기억 원장]`처럼 **정확한 수치·코드·아이템은 결정론적 원장으로 분리 고정**하고 서사 맥락만 LLM으로 압축해 **사실 보존율 `40% → 100%`**를 달성했습니다.
 
 ---
 

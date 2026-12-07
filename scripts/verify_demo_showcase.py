@@ -1,4 +1,4 @@
-"""Automated E2E verification for Demo 2 (demo_showcase/) against a live NPU FLM server."""
+"""Automated E2E verification for Demo 1 (demo_showcase/) against a live NPU FLM server."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def post_json(url: str, payload: dict) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Demo 2 NPU Capability & Fit Studio live endpoints")
+    parser = argparse.ArgumentParser(description="Verify Demo 1 NPU Capability & Fit Studio live endpoints")
     parser.add_argument("--base-url", default="http://127.0.0.1:8093")
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
