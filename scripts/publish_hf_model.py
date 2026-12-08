@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import sys
@@ -17,7 +18,37 @@ REQUIRED_FILES = [
 ]
 OPTIONAL_FILES = ["generation_config.json"]
 
-MODEL_CARD_TEMPLATE = """---
+
+def render_model_card(is_q4ple: bool, repo_id: str) -> str:
+    variant_title = (
+        "Raon-1-nano-NPU2-Q4PLE (4-bit PLE Q4NX for FastFlowLM / AMD XDNA 2)"
+        if is_q4ple
+        else "Raon-1-nano-NPU2 (Q4NX for FastFlowLM / AMD XDNA 2)"
+    )
+    if is_q4ple:
+        ckpt_summary = (
+            "Lightweight `Q4_0 PLE` (`v0.4.0+`, **`2,317.25 MB` / `~2.16 GiB`**, **`-898.01 MB` / `-27.9%`** vs `Q8_0 PLE`) "
+            "checkpoint of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.13B` total parameters = `1.60B` "
+            "4-bit Per-Layer Embeddings + **`1.53B` active weights**) accelerated for **AMD Ryzen AI XDNA 2 (`npu2` / `aie2p`)** "
+            "via [`Raon-1-nano-npu v0.4.0`](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.4.0).\n\n"
+            "> **Sibling Default Checkpoint (`Q8_0 PLE`, `2.99 GiB`):** [`WackyGameStudio/Raon-1-nano-NPU2`](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) (`raon1-nano:3.1b`). "
+            "This `Q4_0 PLE` checkpoint uses Group-32 split-half 4-bit symmetric quantization with 2-step MSE refinement (`table cos=0.9953`, `logit cos=0.9990`, CUDA `CLIcK-100` **`53.00%`** vs BF16 `51.00%`) and **requires `v0.4.0+`**."
+        )
+        ple_spec = "Group-32 `Q4_0` row-major (`898.01 MB`, `mmap`-backed, AVX-512 nibble unpack)"
+        pull_tag = "raon1-nano:3.1b-q4ple"
+        run_server_cmd = ".\\run_server.ps1 -GameMode -ModelTag raon1-nano:3.1b-q4ple -CtxLen 65536"
+    else:
+        ckpt_summary = (
+            "Default `Q8_0 PLE` (`v0.3.0 / v0.4.0`, `3,215.26 MB` / `~2.99 GiB`) checkpoint of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) "
+            "(`3.13B` total parameters = `1.60B` Per-Layer Embeddings + **`1.53B` active weights**) compiled and accelerated for "
+            "**AMD Ryzen AI XDNA 2 (`npu2` / `aie2p`)** via [`Raon-1-nano-npu`](https://github.com/WackyGameStudio/Raon-1-nano-npu).\n\n"
+            "> **Sibling Lightweight Variant (`Q4_0 PLE`, `2.16 GiB`, `-27.9%`):** [`WackyGameStudio/Raon-1-nano-NPU2-Q4PLE`](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2-Q4PLE) (`raon1-nano:3.1b-q4ple`, requires `v0.4.0+`)."
+        )
+        ple_spec = "`Q8_0` row-major (`1,796.01 MB`, `mmap`-backed)"
+        pull_tag = "raon1-nano:3.1b"
+        run_server_cmd = ".\\run_server.ps1 -GameMode -CtxLen 65536"
+
+    return f"""---
 license: apache-2.0
 base_model: KRAFTON/Raon-1-nano
 language:
@@ -34,43 +65,47 @@ tags:
   - mtp
 ---
 
-# Raon-1-nano-NPU2 (Q4NX for FastFlowLM / AMD XDNA 2)
+# {variant_title}
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Raon--1--nano--npu-181717?logo=github)](https://github.com/WackyGameStudio/Raon-1-nano-npu)
-[![Release v0.3.0](https://img.shields.io/badge/Release-v0.3.0-blue)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0)
+[![Release v0.4.0](https://img.shields.io/badge/Release-v0.4.0-blue)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.4.0)
 [![Base Model](https://img.shields.io/badge/Base%20Model-KRAFTON%2FRaon--1--nano-green)](https://huggingface.co/KRAFTON/Raon-1-nano)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-lightgrey)](https://github.com/WackyGameStudio/Raon-1-nano-npu/blob/main/LICENSE)
 
-> **Source Code, Custom XDNA 2 Kernels, Empirical Studies & Interactive Web Demos:**
+> **Source Code, Custom XDNA 2 Kernels, 4-Way Benchmarks & Interactive Web Demos:**
 > **[github.com/WackyGameStudio/Raon-1-nano-npu](https://github.com/WackyGameStudio/Raon-1-nano-npu)**
 
-Pre-quantized `Q4NX` checkpoint (`v0.3.0`, `3,215.26 MB` / `~2.99 GiB`) of [`KRAFTON/Raon-1-nano`](https://huggingface.co/KRAFTON/Raon-1-nano) (`3.13B` total parameters = `1.60B` Per-Layer Embeddings + **`1.53B` active weights**) compiled and accelerated for **AMD Ryzen AI XDNA 2 (`npu2` / `aie2p`)** via the custom FastFlowLM extension in [`Raon-1-nano-npu`](https://github.com/WackyGameStudio/Raon-1-nano-npu).
+{ckpt_summary}
 
-> **v0.3.0 Highlights:** Uses unified **`Q4_K` `lm_head`** + bundles native **`Raon1NanoMTP` (`k=1` transparent speculative decoding)** + unified `M=2` XDNA 2 IRON decode kernels (`mode 4/5`) + internal **Prefix Tree Cache** + **`RAON_GAME_MODE=1`** Zen 5c E-core isolation. Requires the [`Raon-1-nano-npu v0.3.0`](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0) extension bundle.
+> **v0.4.0 Engine Highlights (`M9`–`M11`):** **`aie2p-launchlib` single-context control-packet switching** (`raon_prefill.switches`, `-39~44%` load time) + **`xrt::runlist` Fused Prefill MLP** (`-14~16%` mlp) + **`raon_decode_gemv v2.1` 8-Head / `M=2` MLA** (`3.3x` faster unit kernel, `MIN_KV=1024`) + **Split-KV Double Buffering** (`64K~256K 1.35x`) + **`96K` 3-Band MTP Shortlist** + **Zero-Cost Prompt-Lookup (`n=4, k=1`)** + **Zen 5 `AVX512_BF16`/`VNNI`** + **`RAON_GAME_MODE=1`** (`0%` GPU contention).
 
 ---
 
 ## Architecture & Quantization Specs
 
-- **Hybrid Backbone (`24` layers):** `18` Raon Delta Attention (**RDA**) vector-decay linear layers + `6` NoPE Gated Multi-Head Latent Attention (**MLA**, `262,144` / `256K` max context) + **Raon-mHC** 4-stream hyper-connections + **PLE** (`mmap`-backed)
+- **Hybrid Backbone (`24` layers):** `18` Raon Delta Attention (**RDA**) vector-decay linear layers + `6` NoPE Gated Multi-Head Latent Attention (**MLA**, `262,144` / `256K` max context) + **Raon-mHC** 4-stream hyper-connections + **PLE** ({ple_spec})
 - **Active Footprint:** `1.53B` active compute weights (`1.13B` core + `0.40B` `Q4_K` `lm_head`) + `54.8M` `Raon1NanoMTP` draft head (`36.61 MB` Q4NX)
 - **Chat & Tool Template:** Native FastFlowLM **`qwen_xml`** (`<think>...</think>` reasoning + OpenAI-compatible `<tool_call>` JSON)
 
 ---
 
-## Verified AMD XDNA 2 (`npu2`) Performance
+## Verified `v0.4.0` 4-Way Benchmark (`CPU-only` vs `iGPU Radeon 860M` vs `NPU Default / GameMode`)
 
-Measured on **AMD Ryzen AI 7 350** (XDNA 2 `npu2`, Zen 5 8C/16T, 64 GB RAM, Windows 11, FastFlowLM `v1.0.14`):
+Measured on **AMD Ryzen AI 7 350** (Zen 5 8C/16T, **Radeon 860M Vulkan 1.4**, **XDNA 2 `npu2`**, 64 GB DDR5, Windows 11, FastFlowLM `v1.0.14`, `llama.cpp-raon` `b662635` `Q4_K_M` GGUF):
 
-| Benchmark / Workload | `Default Mode` | `RAON_GAME_MODE=1` | Notes |
-|---|---:|---:|---|
-| **Prefill (`L = 512` / `4096` / `8192`)** | **`884.89`** / `763.01` / `734.20 tok/s` | — | Custom `raon_mla_prefill.xclbin` + `mm_rtm2_glu.xclbin` |
-| **Offline C++ Decode (`64-tok` / `@ctx=512`)** | **`46.23`** / **`52.10 tok/s`** | `42.01` / **`48.67 tok/s`** | Transparent `k=1` MTP (`75.16%` acceptance, `96.77%` in `<tool_call>`) |
-| **Live `flm.exe serve` (`256-tok` / `<tool_call>`)** | `42.55` / **`48.48 tok/s`** | `40.87` / **`46.20 tok/s`** | `budget_512` Game NPC turns `0.89 s` (`53.6 tok/s`, `bf=0/20`) |
-| **Prefix Tree Cache Hit (`4K~12K` multi-turn)** | — | **`2,533 ~ 2,618 tok/s`** | **`4.4x ~ 8.7x` TTFT speedup** (`cos = 1.0`) |
-| **`CLIcK-100` (Korean) / `IFBench-300` (EN)** | — | **`62.00%`** / **`63.00%`** | `IFBench` Turn-1 completion **`76.38%`** (on par with official BF16 `75.9%`) |
+| Workload / Metric | `CPU-only` (`llama.cpp -t 8`) | `iGPU Radeon 860M` (`Vulkan1`) | **`NPU v0.4.0 Default`** (`Q8` / `Q4 PLE`) | **`NPU v0.4.0 GameMode`** (`Q8` / `Q4 PLE`) |
+|---|---:|---:|---:|---:|
+| **Offline Prefill `L = 512` / `2048` / `4096`** | `124.4` / `82.7` / `55.6 tok/s` | `884.1` / `799.3` / `677.5 tok/s` | **`1,157.7` / `1,117.1` / `1,073.3`** *(Q4: `1,108.8 / 1,033.4 / 1,007.9`)* | `928.3` / `925.4` / `937.7 tok/s` *(`cpu_fb=0`)* |
+| **Offline Prefill `L = 8192` / `16384`** | — | — | **`972.3` / `804.0 tok/s`** | `873.3` / `738.0 tok/s` |
+| **Offline Decode `64-tok` (`MTP=OFF` / `ON`)** | `30.7` / — | `43.6` / *(see Live)* | `38.2` / **`45.5 tok/s`** *(Q4: `37.5 / 44.8`)* | `34.6` / **`42.8 tok/s`** *(Q4: `33.8 / 42.2`)* |
+| **Offline Decode `@ctx=512` / `@2048`** | `28.3` / `23.4` *(OFF)* | `42.9` / `38.8` *(OFF)* | **`52.2` / `53.1 tok/s`** *(Q4: `48.8 / 51.2`)* | `46.2` / `49.1 tok/s` *(Q4: `47.3 / 47.8`)* |
+| **Live Server `short_ko` TTFT / Decode** | `233 ms` / `29.9 tok/s` | `166 ms` / `41.4 tok/s` | **`91 ms` / `52.5~64.5 tok/s`** | `113 ms` / `49.2~61.5 tok/s` |
+| **Live Server `gen256_ko` Wall / Decode** | `9.74 s` / `27.3 tok/s` | `6.38 s` / `41.0 tok/s` *(`draft-mtp`: `26.4`)* | **`5.63 s` / `46.2~46.9 tok/s`** | `5.96 s` / `43.9~45.2 tok/s` |
+| **Live Server `ctx3k_ko (3,244 tok)` Cold TTFT / Decode** | `47.02 s` / `21.8 tok/s` | `4.28 s` / `38.4 tok/s` | **`3.14 s` / `43.6~50.9 tok/s`** *(Cache hit `0.65 s`)* | `3.46 s` / `42.5~49.6 tok/s` *(Cache hit `0.69 s`)* |
+| **Live Suite Avg CPU Cores Used (of 8C)** | **`7.63` cores** (`471.1 s`) | **`6.07` cores** (`131.3 s`) | **`1.03` cores** (`20.7 s`, GPU `0%`) | **`1.13` E-cores** (`23.9 s`, P-core & GPU `0%`) |
+| **`CLIcK-100` (KO) / `IFBench-300` (EN)** | — | — | `v0.3.0 GameMode`: **`62.00%`** / **`63.00%`** | CUDA `CLIcK-100`: `Q8 51%`, **`Q4_0 PLE 53%`** |
 
-Full profiling, kernel design, and accuracy validation are documented in [`docs/06-v3-optimization-plan.md`](https://github.com/WackyGameStudio/Raon-1-nano-npu/blob/main/docs/06-v3-optimization-plan.md).
+Full methodology, logs, and analysis are in [`docs/14-v4-npu-optimization-roadmap.md`](https://github.com/WackyGameStudio/Raon-1-nano-npu/blob/main/docs/14-v4-npu-optimization-roadmap.md) and [`docs/15-v0.4.0-cpu-igpu-npu-benchmark.md`](https://github.com/WackyGameStudio/Raon-1-nano-npu/blob/main/docs/15-v0.4.0-cpu-igpu-npu-benchmark.md).
 
 ---
 
@@ -109,14 +144,14 @@ Because `Raon-1-nano` uses **`1.53B` active weights**, prompting style matters s
 
 ## One-Click Download & Serve (`flm.exe v1.0.14+`)
 
-1. Download **`raon1-nano-npu-v0.3.0-win-x64-npu2.zip`** from [GitHub Releases (`v0.3.0`)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.3.0) and extract it.
-2. Pull the pre-quantized weights from this HuggingFace repo via `flm`:
+1. Download **`raon1-nano-npu-v0.4.0-win-x64-npu2.zip`** from [GitHub Releases (`v0.4.0`)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.4.0) and extract it.
+2. Pull the pre-quantized weights from this HuggingFace repo (`{repo_id}`) via `flm`:
    ```powershell
-   flm.exe --model-extension .\\extension.json pull raon1-nano:3.1b
+   flm.exe --model-extension .\\extension.json pull {pull_tag}
    ```
 3. Launch the OpenAI-compatible server:
    ```powershell
-   .\\run_server.ps1 -GameMode -CtxLen 65536
+   {run_server_cmd}
    ```
 
 ## License
@@ -153,11 +188,19 @@ def sha256_file(path: Path) -> str:
 def update_catalog(
     catalog_path: Path,
     repo_id: str,
+    tag: str,
+    variant_name: str,
     total_bytes: int | None,
     model_dir: Path | None = None,
 ) -> None:
     data = json.loads(catalog_path.read_text(encoding="utf-8"))
-    entry = data["models"]["raon1-nano"]["3.1b"]
+    family = data["models"]["raon1-nano"]
+    if tag in family:
+        entry = family[tag]
+    else:
+        entry = copy.deepcopy(family["3.1b"])
+        family[tag] = entry
+    entry["name"] = variant_name
     entry["url"] = f"https://huggingface.co/{repo_id}"
     entry["file_url"] = f"https://huggingface.co/api/models/{repo_id}/tree/main"
     if model_dir is not None and model_dir.is_dir():
@@ -192,7 +235,17 @@ def main() -> int:
     parser.add_argument(
         "--repo-id",
         required=True,
-        help="Target HuggingFace repo ID (e.g. OrgName/Raon-1-nano-NPU2)",
+        help="Target HuggingFace repo ID (e.g. WackyGameStudio/Raon-1-nano-NPU2)",
+    )
+    parser.add_argument(
+        "--tag",
+        default="3.1b",
+        help="Catalog tag key under models.raon1-nano (e.g. 3.1b or 3.1b-q4ple)",
+    )
+    parser.add_argument(
+        "--variant-name",
+        default="",
+        help="Local model directory / catalog entry name (defaults to repo basename)",
     )
     parser.add_argument(
         "--model-dir",
@@ -233,19 +286,26 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    variant_name = args.variant_name or args.repo_id.split("/")[-1]
+    is_q4ple = ("q4ple" in args.tag.lower()) or ("q4ple" in variant_name.lower())
+    card_md = render_model_card(is_q4ple=is_q4ple, repo_id=args.repo_id)
+
     if args.update_card_only:
         if args.dry_run:
-            print(f"[publish_hf] [dry-run] Would upload README.md ({len(MODEL_CARD_TEMPLATE.encode('utf-8'))} bytes) to https://huggingface.co/{args.repo_id}")
+            print(
+                f"[publish_hf] [dry-run] Would upload README.md ({len(card_md.encode('utf-8'))} bytes, "
+                f"q4ple={is_q4ple}) to https://huggingface.co/{args.repo_id}"
+            )
             return 0
         from huggingface_hub import HfApi
 
         api = HfApi()
         api.upload_file(
-            path_or_fileobj=MODEL_CARD_TEMPLATE.encode("utf-8"),
+            path_or_fileobj=card_md.encode("utf-8"),
             path_in_repo="README.md",
             repo_id=args.repo_id,
             repo_type="model",
-            commit_message="Update Raon-1-nano-NPU2 model card with benchmarks, prompting guide, and GitHub links",
+            commit_message="Update model card to v0.4.0 (4-way benchmarks, Q4PLE link & highlights)",
         )
         print(f"[publish_hf] Updated Model Card: https://huggingface.co/{args.repo_id}")
         return 0
@@ -260,7 +320,7 @@ def main() -> int:
         )
 
     if args.dry_run:
-        print(f"[publish_hf] [dry-run] Target repo: https://huggingface.co/{args.repo_id}")
+        print(f"[publish_hf] [dry-run] Target repo: https://huggingface.co/{args.repo_id} (tag={args.tag})")
         print(
             f"[publish_hf] [dry-run] Would set catalog url -> https://huggingface.co/{args.repo_id}"
         )
@@ -289,11 +349,11 @@ def main() -> int:
             exist_ok=True,
         )
         api.upload_file(
-            path_or_fileobj=MODEL_CARD_TEMPLATE.encode("utf-8"),
+            path_or_fileobj=card_md.encode("utf-8"),
             path_in_repo="README.md",
             repo_id=args.repo_id,
             repo_type="model",
-            commit_message="Add Raon-1-nano-NPU2 model card for FastFlowLM",
+            commit_message=f"Add {variant_name} v0.4.0 model card for FastFlowLM",
         )
         for path in upload_paths:
             print(f"[publish_hf] Uploading {path.name}...")
@@ -310,10 +370,12 @@ def main() -> int:
         update_catalog(
             args.catalog,
             args.repo_id,
+            args.tag,
+            variant_name,
             total_bytes,
             args.model_dir if args.model_dir.exists() else None,
         )
-        print(f"[publish_hf] Updated {args.catalog} for repo {args.repo_id}")
+        print(f"[publish_hf] Updated {args.catalog} tag={args.tag} ({variant_name}) for {args.repo_id}")
         print(
             "[publish_hf] Rebuild (`cmake --build build --config Release`) or rerun "
             "scripts/package_release.ps1 to bundle the updated catalog.json."

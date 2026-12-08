@@ -9,6 +9,7 @@
 param(
     [string]$BundleDir = "",
     [string]$ModelHome = "",
+    [string]$ModelTag = "raon1-nano:3.1b",
     [int]$Port = 52629,
     [int]$CtxLen = 65536,
     [switch]$GameMode,
@@ -35,29 +36,31 @@ if (-not (Test-Path $ExtManifest) -or -not (Test-Path $ExtDll)) {
     throw "Extension bundle incomplete in '$BundleDir'. Expected extension.json and raon_model_extension.dll."
 }
 
-# Resolve FLM_MODEL_PATH root containing models\Raon-1-nano-NPU2\.
+$ModelVariantName = if ($ModelTag -match "q4ple") { "Raon-1-nano-NPU2-Q4PLE" } else { "Raon-1-nano-NPU2" }
+
+# Resolve FLM_MODEL_PATH root containing models\<ModelVariantName>\.
 if ([string]::IsNullOrWhiteSpace($ModelHome)) {
     if (-not [string]::IsNullOrWhiteSpace($env:FLM_MODEL_PATH)) {
         $ModelHome = $env:FLM_MODEL_PATH
-    } elseif (Test-Path (Join-Path (Get-Location) "models\Raon-1-nano-NPU2\model.q4nx")) {
+    } elseif (Test-Path (Join-Path (Get-Location) "models\$ModelVariantName\model.q4nx")) {
         $ModelHome = (Get-Location).Path
     } else {
         $RepoRoot = Split-Path $PSScriptRoot -Parent
         $DefaultArtifactsHome = Join-Path $RepoRoot "artifacts\flm_home"
-        if (Test-Path (Join-Path $DefaultArtifactsHome "models\Raon-1-nano-NPU2\model.q4nx")) {
+        if (Test-Path (Join-Path $DefaultArtifactsHome "models\$ModelVariantName\model.q4nx")) {
             $ModelHome = $DefaultArtifactsHome
-        } elseif (Test-Path (Join-Path $PSScriptRoot "flm_home\models\Raon-1-nano-NPU2\model.q4nx")) {
+        } elseif (Test-Path (Join-Path $PSScriptRoot "flm_home\models\$ModelVariantName\model.q4nx")) {
             $ModelHome = Join-Path $PSScriptRoot "flm_home"
         } else {
-            throw "Could not find 'models\Raon-1-nano-NPU2\model.q4nx'. Pass -ModelHome <flm_home_dir> or set `$env:FLM_MODEL_PATH."
+            throw "Could not find 'models\$ModelVariantName\model.q4nx'. Pass -ModelHome <flm_home_dir> or set `$env:FLM_MODEL_PATH."
         }
     }
 }
 
-$ModelDir = Join-Path $ModelHome "models\Raon-1-nano-NPU2"
+$ModelDir = Join-Path $ModelHome "models\$ModelVariantName"
 $ModelQ4nx = Join-Path $ModelDir "model.q4nx"
 if (-not (Test-Path $ModelQ4nx)) {
-    throw "Missing '$ModelQ4nx'. Convert KRAFTON/Raon-1-nano with 'python scripts\convert_q4nx.py' into '$ModelDir' first."
+    throw "Missing '$ModelQ4nx'. Pull via 'flm.exe --model-extension .\extension.json pull $ModelTag' or convert KRAFTON/Raon-1-nano first."
 }
 
 # Locate flm.exe binary.
@@ -89,7 +92,8 @@ if ($PrefixCacheMb -gt 0) {
 Write-Host "[raon-launcher] flm.exe    : $FlmExe"
 Write-Host "[raon-launcher] extension  : $ExtManifest"
 Write-Host "[raon-launcher] model_home : $($env:FLM_MODEL_PATH)"
+Write-Host "[raon-launcher] model_tag  : $ModelTag"
 Write-Host "[raon-launcher] endpoint   : http://127.0.0.1:$Port/v1 (ctx_len=$CtxLen, game_mode=$([bool]$GameMode))"
 
-& $FlmExe --model-extension $ExtManifest serve "raon1-nano:3.1b" --port $Port --ctx-len $CtxLen
+& $FlmExe --model-extension $ExtManifest serve $ModelTag --port $Port --ctx-len $CtxLen
 exit $LASTEXITCODE

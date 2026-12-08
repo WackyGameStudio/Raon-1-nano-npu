@@ -9,7 +9,7 @@ on:
       xclbin_tag:
         description: "Release tag to reuse prebuilt AIE2p .xclbin kernels from"
         required: false
-        default: "v0.3.0"
+        default: "v0.4.0"
         type: string
       version_label:
         description: "Archive version label for manual dispatch"
@@ -152,11 +152,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = "${{ inputs.xclbin_tag }}"
           $isDefaultTag = [string]::IsNullOrWhiteSpace($tag)
-          if ($isDefaultTag) { $tag = "v0.3.0" }
+          if ($isDefaultTag) { $tag = "v0.4.0" }
 
           # Wait briefly if the tag release exists or is being created with its asset upload.
           $hasTag = $false
-          $maxAttempts = if ($tag -eq "v0.3.0") { 6 } else { 1 }
+          $maxAttempts = if ($tag -eq "v0.4.0") { 6 } else { 1 }
           for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
               gh release view $tag --repo "${{ github.repository }}" 1>$null 2>$null
@@ -172,8 +172,8 @@ jobs:
           }
 
           if (-not $hasTag) {
-            if ($tag -eq "v0.3.0") {
-              throw "Release $tag not found; refusing to fall back to older v0.2.x xclbins without M=2 MTP support."
+            if ($tag -eq "v0.4.0") {
+              throw "Release $tag not found; refusing to fall back to older releases without v0.4.0 xclbins and .switches."
             }
             $tag = gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q ".[0].tagName"
             if ([string]::IsNullOrWhiteSpace($tag)) {
@@ -203,9 +203,13 @@ jobs:
           $dstXclbinDir = "build/bundle/xclbins"
           New-Item -ItemType Directory -Force -Path $dstXclbinDir | Out-Null
           Copy-Item -Path (Join-Path $extractDir "xclbins\*.xclbin") -Destination $dstXclbinDir -Force
+          Copy-Item -Path (Join-Path $extractDir "xclbins\*.switches") -Destination $dstXclbinDir -Force
           $decodeXclbin = Get-Item (Join-Path $dstXclbinDir "raon_decode_gemv.xclbin")
           if ($decodeXclbin.Length -lt 800000) {
-            throw "Unexpected raon_decode_gemv.xclbin size ($($decodeXclbin.Length) B < 800000 B); expected M7 M=2 bitstream."
+            throw "Unexpected raon_decode_gemv.xclbin size ($($decodeXclbin.Length) B < 800000 B); expected M7/M10B bitstream."
+          }
+          if (-not (Test-Path (Join-Path $dstXclbinDir "raon_prefill.switches"))) {
+            throw "Missing raon_prefill.switches in extracted release xclbins."
           }
           Get-ChildItem $dstXclbinDir | Select-Object Name, Length
 

@@ -164,13 +164,17 @@
 Windows 11 + **AMD Ryzen AI XDNA 2 (`npu2`)** + **FastFlowLM `v1.0.14+`** 환경이면 소스 빌드나 가중치 변환 없이 바로 실행할 수 있습니다.
 
 1. [GitHub Releases (`v0.4.0`)](https://github.com/WackyGameStudio/Raon-1-nano-npu/releases/tag/v0.4.0)에서 **`raon1-nano-npu-v0.4.0-win-x64-npu2.zip`** 다운로드 후 압축 해제
-2. 압축 해제한 폴더에서 [WackyGameStudio/Raon-1-nano-NPU2](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) 양자화 모델 다운로드 및 실행:
+2. 압축 해제한 폴더에서 양자화 모델 다운로드 및 실행 (기본 **`Q8_0 PLE` (`2.99 GiB`)**: [Raon-1-nano-NPU2](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2) / 경량 **`Q4_0 PLE` (`2.16 GiB`, `-27.9%`)**: [Raon-1-nano-NPU2-Q4PLE](https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2-Q4PLE)):
    ```powershell
-   # 1) Q4NX 모델 자동 다운로드 (최초 1회, 약 2.99 GiB / v0.3.0 MTP 포함)
+   # 1-A) 기본 Q8_0 PLE 체크포인트 다운로드 (약 2.99 GiB, v0.3.0 / v0.4.0 공용)
    flm.exe --model-extension .\extension.json pull raon1-nano:3.1b
+
+   # 1-B) 또는 경량 Q4_0 PLE 체크포인트 다운로드 (약 2.16 GiB, v0.4.0+ 전용)
+   flm.exe --model-extension .\extension.json pull raon1-nano:3.1b-q4ple
 
    # 2) OpenAI 호환 서버 실행 (-GameMode: 게임 병행 E-코어 격리 모드)
    .\run_server.ps1 -GameMode -CtxLen 65536
+   # Q4_0 PLE 모델 사용 시: .\run_server.ps1 -GameMode -ModelTag raon1-nano:3.1b-q4ple -CtxLen 65536
    ```
 
 ### 1. 소스 빌드 사전 준비

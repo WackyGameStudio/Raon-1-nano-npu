@@ -58,6 +58,63 @@
             "sha256": "fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8"
           }
         ]
+      },
+      "3.1b-q4ple": {
+        "name": "Raon-1-nano-NPU2-Q4PLE",
+        "url": "https://huggingface.co/WackyGameStudio/Raon-1-nano-NPU2-Q4PLE",
+        "flm_min_version": "1.0.14",
+        "files": [
+          "config.json",
+          "model.q4nx",
+          "tokenizer.json",
+          "tokenizer_config.json",
+          "chat_template.jinja"
+        ],
+        "backend": "flm_npu",
+        "backend_provider": "raon1_nano_ext",
+        "frontend_provider": "raon1_nano_ext",
+        "tools": true,
+        "default_context_length": 32768,
+        "max_prefill_len": 4096,
+        "supported_platforms": [
+          "aie2p"
+        ],
+        "details": {
+          "family": "raon1_nano",
+          "format": "NPU2",
+          "think": true,
+          "parameter_size": "3.1B"
+        },
+        "file_url": "https://huggingface.co/api/models/WackyGameStudio/Raon-1-nano-NPU2-Q4PLE/tree/main",
+        "size": 2329477572,
+        "footprint": 2.67,
+        "file_records": [
+          {
+            "path": "config.json",
+            "size": 1454,
+            "sha256": "e2f2c7d08cffbd9d13cdbfab25fe588619305aaea19c2ae4c5633104becb0442"
+          },
+          {
+            "path": "model.q4nx",
+            "size": 2317250048,
+            "sha256": "4c4de6c015353579a6955727d10970a10e499731bbf64ee6c2277ca635abca35"
+          },
+          {
+            "path": "tokenizer.json",
+            "size": 12219054,
+            "sha256": "47752d33008f5dd7cc91d875f1b798d1f1ad8f6a0e84aac9e67cbb49f9da16af"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "size": 281,
+            "sha256": "d5d612aeef88d4564d2010ab7f65b7e54821acfd7ccda80739dd19761840bcde"
+          },
+          {
+            "path": "chat_template.jinja",
+            "size": 6735,
+            "sha256": "fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8"
+          }
+        ]
       }
     }
   }
