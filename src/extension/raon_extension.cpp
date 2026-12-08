@@ -183,15 +183,25 @@ public:
         std::string resolved_decode_gemv_xclbin;
         std::string resolved_mla_prefill_xclbin;
 #ifdef RAON_HAS_XRT
-        if (ctx.runtime_device_handle != nullptr &&
-            ctx.npu_runtime == FLM_MODEL_EXTENSION_NPU_RUNTIME_XRT) {
+#if defined(FLM_USE_HRX)
+        const bool runtime_ok = (ctx.npu_runtime == FLM_MODEL_EXTENSION_NPU_RUNTIME_HRX);
+#else
+        const bool runtime_ok =
+            (ctx.runtime_device_handle != nullptr &&
+             ctx.npu_runtime == FLM_MODEL_EXTENSION_NPU_RUNTIME_XRT);
+#endif
+        if (runtime_ok) {
             resolved_xclbin = resolve_mm_xclbin(ctx);
             resolved_lm_head_xclbin = resolve_lm_head_xclbin(ctx);
             resolved_decode_gemv_xclbin = resolve_decode_gemv_xclbin(ctx);
             resolved_mla_prefill_xclbin = resolve_mla_prefill_xclbin(ctx);
             if (!resolved_xclbin.empty()) {
                 raon::XrtExecutorConfig xcfg;
+#if defined(FLM_USE_HRX)
+                xcfg.borrowed_xcl_handle = nullptr;
+#else
                 xcfg.borrowed_xcl_handle = ctx.runtime_device_handle;
+#endif
                 xcfg.mm_xclbin_path = resolved_xclbin;
                 xcfg.lm_head_xclbin_path = resolved_lm_head_xclbin;
                 xcfg.decode_gemv_xclbin_path = resolved_decode_gemv_xclbin;
@@ -199,7 +209,7 @@ public:
                 xcfg.npu_min_tokens = 16;
                 xcfg.enable_preemption = (ctx.enable_preemption != 0);
                 model_.set_linear_executor(
-                    std::make_unique<raon::XrtNpuLinearExecutor>(model_.thread_pool(), xcfg));
+                    std::make_unique<raon::HrxNpuLinearExecutor>(model_.thread_pool(), xcfg));
             }
         }
 #endif
@@ -208,7 +218,12 @@ public:
             const std::filesystem::path lhp(resolved_lm_head_xclbin);
             const std::filesystem::path dgp(resolved_decode_gemv_xclbin);
             const std::filesystem::path mlap(resolved_mla_prefill_xclbin);
-            std::cout << "[raon1-nano-npu] XRT NPU offload active (mm.xclbin: "
+#if defined(RAON_HAS_XRT)
+            const char* npu_rt_label = raon::kNpuRuntimeBackend;
+#else
+            const char* npu_rt_label = "npu";
+#endif
+            std::cout << "[raon1-nano-npu] " << npu_rt_label << " NPU offload active (mm.xclbin: "
                       << xp.filename().string()
                       << (model_.linear_executor()->is_decode_gemv_npu_active()
                               ? (", decode_gemv: " + dgp.filename().string())
@@ -216,11 +231,18 @@ public:
                                      ? (", lm_head: " + lhp.filename().string())
                                      : ""))
                       << (model_.linear_executor()->is_mla_prefill_npu_active()
-                              ? (", mla_prefill: " + mlap.filename().string())
+                              ? (std::string(", mla_prefill: ") + mlap.filename().string() +
+                                 (model_.linear_executor()->is_prefill_switch_active() ? " [ctrlpkt-switch]" : ""))
+                              : "")
+                      << (model_.linear_executor()->supports_prefill_fused_mlp()
+                              ? ", prefill_mlp=runlist"
+                              : "")
+                      << (model_.linear_executor()->is_decode_split_switch_active()
+                              ? ", decode_split_switch=on"
                               : "")
                       << ")" << std::endl;
         } else {
-            std::cout << "[raon1-nano-npu] XRT NPU offload inactive (CPU AVX-512 fallback)"
+            std::cout << "[raon1-nano-npu] NPU offload inactive (CPU AVX-512 fallback)"
                       << std::endl;
         }
         const auto& pool = model_.thread_pool();
@@ -234,6 +256,7 @@ public:
                   << ", prefix_cache_mb=" << (model_.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
                   << ", prefix_stride=" << model_.prefix_cache_stride_tokens()
                   << ", mtp=" << (model_.is_mtp_active() ? "on(k=1)" : (model_.has_mtp() ? "disabled" : "none"))
+                  << ", pl_ngram=" << model_.prompt_lookup_ngram()
                   << std::endl;
     }
 

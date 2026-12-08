@@ -19,6 +19,7 @@ constexpr size_t kQ8NpuBlockBytes = 8704;
 
 enum class TensorDType {
     kInt8,
+    kUInt8,
     kBF16,
     kFP32,
 };
@@ -54,6 +55,13 @@ struct Q8RowMajorView {
     size_t cols = 0;
 };
 
+struct Q4RowMajorView {
+    const uint8_t* q = nullptr;
+    const bf16_t* scale = nullptr;
+    size_t rows = 0;
+    size_t cols = 0;
+};
+
 struct BF16View {
     const bf16_t* data = nullptr;
     size_t numel = 0;
@@ -85,6 +93,7 @@ public:
     Q4KView get_q4k(const std::string& name) const;
     Q8NpuView get_q8_npu(const std::string& name) const;
     Q8RowMajorView get_q8_rowmajor(const std::string& name) const;
+    Q4RowMajorView get_q4_rowmajor(const std::string& name) const;
     BF16View get_bf16(const std::string& name) const;
     FP32View get_fp32(const std::string& name) const;
 

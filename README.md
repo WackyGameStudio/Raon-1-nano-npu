@@ -364,6 +364,7 @@ Raon-1-nano-npu/
     ├── 11-model-capability-and-optimal-direction.md # 1.53B 활성 한계 정밀 진단(C1~C3) 및 최적 게임 AI 활용 방향 보고서
     ├── 12-demo2-capability-showcase-design.md # 데모 1: 비게임 Raon-1-nano NPU 적합성·역량 쇼케이스 스튜디오 설계서
     ├── 13-persona-role-prompting-study.md # "너는 ~다" 역할 지정 vs 무역할·경계조건 프롬프트 실증 분석
+    ├── 14-v4-npu-optimization-roadmap.md # NPU 완전 이전 한계 분석 · v0.3 해결책 요약 · v0.4+ 3단계 최적화 로드맵 (M9~M11)
     └── images/                            # 웹 데모 · CRPG · 쇼케이스 스튜디오 실측 스크린샷 12종
 ```
 

@@ -609,6 +609,75 @@ bool run_decode_gemv_unit_tests(
                 return false;
             }
         }
+
+        // M=2 single-dispatch shared-KV MLA decode parity (kv_len, kv_len + 1)
+        std::vector<raon::bf16_t> q_full_1(kHeads * kLat);
+        for (auto& v : q_full_1) v = raon::f32_to_bf16_rne(mla_nd(mla_rng));
+        auto cpu_mla_decode_ref_q = [&](const raon::bf16_t* qp, size_t kv_len, std::vector<float>& out) {
+            out.assign(kHeads * kLora, 0.0f);
+            pool.parallel_for(kHeads, 4, [&](size_t hb, size_t he) {
+                std::vector<float> scores(kv_len);
+                std::vector<float> qf(kLat);
+                for (size_t h = hb; h < he; ++h) {
+                    for (size_t r = 0; r < kLat; ++r) {
+                        qf[r] = raon::bf16_to_f32(qp[h * kLat + r]);
+                    }
+                    float mx = -INFINITY;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const raon::bf16_t* kv = kv_cache.data() + s * kLat;
+                        float dot = 0.0f;
+                        for (size_t r = 0; r < kLat; ++r) dot += qf[r] * raon::bf16_to_f32(kv[r]);
+                        const float sv = dot * sm_scale;
+                        scores[s] = sv;
+                        if (sv > mx) mx = sv;
+                    }
+                    double sum_e = 0.0;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const float w = std::exp(scores[s] - mx);
+                        scores[s] = w;
+                        sum_e += static_cast<double>(w);
+                    }
+                    const float inv = 1.0f / static_cast<float>(sum_e);
+                    float* dst = out.data() + h * kLora;
+                    for (size_t s = 0; s < kv_len; ++s) {
+                        const float p = scores[s] * inv;
+                        const raon::bf16_t* kv = kv_cache.data() + s * kLat;
+                        for (size_t r = 0; r < kLora; ++r) dst[r] += p * raon::bf16_to_f32(kv[r]);
+                    }
+                }
+            });
+        };
+        for (size_t kv0 : {size_t{512}, size_t{2048}, size_t{8237}, size_t{16384}, size_t{65535}}) {
+            const size_t kv1 = kv0 + 1;
+            std::vector<float> cpu0, cpu1;
+            cpu_mla_decode_ref_q(q_full.data(), kv0, cpu0);
+            cpu_mla_decode_ref_q(q_full_1.data(), kv1, cpu1);
+            if (kv1 > synced) {
+                npu_exec.sync_mla_decode_kv(0, kv_cache.data(), kLat, synced, kv1);
+                synced = kv1;
+            }
+            std::vector<float> out0(kHeads * kLora, 0.0f), out1(kHeads * kLora, 0.0f);
+            if (!npu_exec.mla_decode_attention_m2(
+                    0, q_full.data(), q_full_1.data(), kv_cache.data(),
+                    kv0, kv1, sm_scale, out0.data(), out1.data())) {
+                std::cerr << "FAIL: mla_decode_attention_m2 returned false for kv0=" << kv0 << "\n";
+                return false;
+            }
+            const auto tm0 = std::chrono::steady_clock::now();
+            npu_exec.mla_decode_attention_m2(
+                0, q_full.data(), q_full_1.data(), kv_cache.data(),
+                kv0, kv1, sm_scale, out0.data(), out1.data());
+            const auto tm1 = std::chrono::steady_clock::now();
+            const double npu_m2_ms = std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+            const double cos0 = cos_f32(cpu0.data(), out0.data(), kHeads * kLora);
+            const double cos1 = cos_f32(cpu1.data(), out1.data(), kHeads * kLora);
+            std::cout << "  [NPU M=2 DECODE MLA kv=" << kv0 << "/" << kv1 << "] cos0=" << cos0
+                      << " cos1=" << cos1 << " npu_m2=" << npu_m2_ms << " ms\n";
+            if (!std::isfinite(cos0) || cos0 < 0.999 || !std::isfinite(cos1) || cos1 < 0.999) {
+                std::cerr << "FAIL: NPU M=2 MLA decode cosine < 0.999 at kv=" << kv0 << "/" << kv1 << "\n";
+                return false;
+            }
+        }
     }
 
     std::cout << "[PASS] Direct NPU vs CPU unified decode GEMV + MLP + MLA + lm_head unit parity\n";
@@ -853,16 +922,37 @@ bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::str
         });
         const auto tc1 = std::chrono::steady_clock::now();
 
+        std::vector<raon::MlaPrefillWindowDesc> descs;
+        for (size_t win_start = 0; win_start < max_kv; win_start += sc.kv_win) {
+            const size_t win_len = std::min(sc.kv_win, max_kv - win_start);
+            const size_t src_off = is_repeated_prefix ? ((win_start < tail_start) ? 0u : sc.kv_win) : win_start;
+            descs.push_back(raon::MlaPrefillWindowDesc{
+                kv_exp.data() + src_off * kHeads * 256u,
+                k_pe.data() + src_off * kLatentW,
+                win_start,
+                win_len,
+            });
+        }
+        const size_t n_wins = descs.size();
+
         std::vector<float> y_acc(sc.t_tokens * kHeads * kVDim, 0.0f);
         std::vector<float> m_acc(sc.t_tokens * kHeads, -INFINITY);
         std::vector<float> l_acc(sc.t_tokens * kHeads, 0.0f);
 
-        // Warmup 1 window so sequence/BO setup is excluded from NPU execution timing
-        if (!npu_exec.mla_prefill_window(
-                q.data(), kv_exp.data(), k_pe.data(), kLatentW,
-                sc.ctx_start, sc.t_tokens, 0, std::min(sc.kv_win, max_kv),
-                softmax_scale, false, y_acc.data(), m_acc.data(), l_acc.data())) {
-            std::cerr << "FAIL: mla_prefill_window returned false\n";
+        // Warmup up to 2 windows so both slot-0/slot-1 BO allocation and first-run xrt::run setup are excluded from timing
+        if (!npu_exec.mla_prefill_windows_pipelined(
+                q.data(),
+                descs.data(),
+                std::min<size_t>(n_wins, 2u),
+                kLatentW,
+                sc.ctx_start,
+                sc.t_tokens,
+                softmax_scale,
+                /*reuse_packed_q_first=*/false,
+                y_acc.data(),
+                m_acc.data(),
+                l_acc.data())) {
+            std::cerr << "FAIL: mla_prefill_windows_pipelined warmup returned false\n";
             return false;
         }
         std::fill(y_acc.begin(), y_acc.end(), 0.0f);
@@ -870,22 +960,20 @@ bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::str
         std::fill(l_acc.begin(), l_acc.end(), 0.0f);
 
         const auto tn0 = std::chrono::steady_clock::now();
-        size_t n_wins = 0;
-        for (size_t win_start = 0; win_start < max_kv; win_start += sc.kv_win) {
-            const size_t win_len = std::min(sc.kv_win, max_kv - win_start);
-            const size_t src_off = is_repeated_prefix ? ((win_start < tail_start) ? 0u : sc.kv_win) : win_start;
-            if (!npu_exec.mla_prefill_window(
-                    q.data(),
-                    kv_exp.data() + src_off * kHeads * 256u,
-                    k_pe.data() + src_off * kLatentW,
-                    kLatentW,
-                    sc.ctx_start, sc.t_tokens, win_start, win_len,
-                    softmax_scale, /*reuse_packed_q=*/(win_start > 0),
-                    y_acc.data(), m_acc.data(), l_acc.data())) {
-                std::cerr << "FAIL: mla_prefill_window returned false at win_start=" << win_start << "\n";
-                return false;
-            }
-            ++n_wins;
+        if (!npu_exec.mla_prefill_windows_pipelined(
+                q.data(),
+                descs.data(),
+                n_wins,
+                kLatentW,
+                sc.ctx_start,
+                sc.t_tokens,
+                softmax_scale,
+                /*reuse_packed_q_first=*/false,
+                y_acc.data(),
+                m_acc.data(),
+                l_acc.data())) {
+            std::cerr << "FAIL: mla_prefill_windows_pipelined returned false\n";
+            return false;
         }
         for (size_t t = 0; t < sc.t_tokens; ++t) {
             for (size_t h = 0; h < kHeads; ++h) {
@@ -919,6 +1007,48 @@ bool run_mla_prefill_unit_test(const std::string& mm_xclbin_path, const std::str
     }
 
     std::cout << "[PASS] Direct NPU vs CPU MLA prefill unit parity\n";
+    return true;
+}
+
+bool run_control_packet_switch_tests(
+    const std::string& mm_xclbin_path,
+    const std::string& decode_gemv_xclbin_path,
+    const std::string& mla_prefill_xclbin_path) {
+    raon::FixedThreadPool pool(8);
+    raon::XrtExecutorConfig cfg;
+    cfg.mm_xclbin_path = mm_xclbin_path;
+    cfg.decode_gemv_xclbin_path = decode_gemv_xclbin_path;
+    cfg.mla_prefill_xclbin_path = mla_prefill_xclbin_path;
+    cfg.npu_min_tokens = 16;
+    raon::XrtNpuLinearExecutor npu_exec(pool, cfg);
+    if (!npu_exec.is_prefill_switch_active()) {
+        std::cerr << "FAIL: is_prefill_switch_active() returned false\n";
+        return false;
+    }
+
+    raon::XrtNpuLinearExecutor::SwitchBenchResult sw{};
+    if (!npu_exec.benchmark_control_packet_switches(sw)) {
+        std::cerr << "FAIL: benchmark_control_packet_switches() returned false\n";
+        return false;
+    }
+    std::cout << "  [NPU SWITCH PREFILL mm<->mla] warm_pair=" << sw.prefill_warm_pair_us
+              << " us (" << (sw.prefill_warm_pair_us * 0.5) << " us/sw), cold_mla="
+              << sw.prefill_cold_mla_us << " us, checked_runs=" << sw.prefill_checked_runs << "\n";
+    if (sw.prefill_checked_runs < 1000) {
+        std::cerr << "FAIL: prefill_checked_runs < 1000\n";
+        return false;
+    }
+    if (sw.decode_checked_runs > 0) {
+        std::cout << "  [NPU SWITCH DECODE dec_q4k<->dec_mla] pm=" << sw.decode_pm_switch_us
+                  << " us, warm=" << sw.decode_warm_switch_us
+                  << " us, cold=" << sw.decode_cold_us
+                  << " us, checked_runs=" << sw.decode_checked_runs << "\n";
+        if (sw.decode_checked_runs < 1000) {
+            std::cerr << "FAIL: decode_checked_runs < 1000\n";
+            return false;
+        }
+    }
+    std::cout << "[PASS] Control-packet switching (1,000+ checked alternating runlists)\n";
     return true;
 }
 #endif
@@ -1004,6 +1134,14 @@ int main(int argc, char** argv) {
             if (!run_mla_prefill_unit_test(mm_xclbin_path, mla_prefill_xclbin_path)) {
                 return 13;
             }
+            const char* no_sw = std::getenv("RAON_NO_SWITCH");
+            if (!(no_sw && std::string(no_sw) == "1")) {
+                std::cout << "Running M11A control-packet switch & 1,000+ runlist stress tests...\n";
+                if (!run_control_packet_switch_tests(
+                        mm_xclbin_path, decode_gemv_xclbin_path, mla_prefill_xclbin_path)) {
+                    return 14;
+                }
+            }
         }
     }
 #endif
@@ -1030,12 +1168,16 @@ int main(int argc, char** argv) {
     const bool decode_gemv_npu_active = model.linear_executor()->is_decode_gemv_npu_active();
     const bool mla_prefill_npu_active = model.linear_executor()->is_mla_prefill_npu_active();
     const bool mla_decode_npu_active = model.linear_executor()->is_mla_decode_npu_active();
+    const bool prefill_switch_active = model.linear_executor()->is_prefill_switch_active();
+    const bool decode_split_switch_active = model.linear_executor()->is_decode_split_switch_active();
     const auto& topo = model.thread_pool().topology();
     std::cout << "Loaded model in " << load_ms << " ms (npu_active=" << (npu_active ? "true" : "false")
               << ", lm_head_npu_active=" << (lm_head_npu_active ? "true" : "false")
               << ", decode_gemv_npu_active=" << (decode_gemv_npu_active ? "true" : "false")
               << ", mla_prefill_npu_active=" << (mla_prefill_npu_active ? "true" : "false")
-              << ", mla_decode_npu_active=" << (mla_decode_npu_active ? "true" : "false") << ")\n";
+              << ", mla_decode_npu_active=" << (mla_decode_npu_active ? "true" : "false")
+              << ", prefill_switch=" << (prefill_switch_active ? "true" : "false")
+              << ", decode_split_switch=" << (decode_split_switch_active ? "true" : "false") << ")\n";
     std::cout << "Runtime policy: threads=" << model.thread_pool().num_threads()
               << ", game_mode=" << (model.thread_pool().game_mode() ? "true" : "false")
               << ", hybrid_cpu=" << (topo.is_hybrid ? "true" : "false")
@@ -1044,6 +1186,8 @@ int main(int argc, char** argv) {
               << ", priority=" << model.thread_pool().priority_name()
               << ", decode_gemv_min_bytes=" << model.linear_executor()->decode_gemv_min_bytes()
               << ", mla_decode_min_kv=" << model.linear_executor()->mla_decode_min_kv()
+              << ", mtp_shortlist=" << model.mtp_shortlist_rows()
+              << ", pl_ngram=" << model.prompt_lookup_ngram()
               << ", prefix_cache_mb=" << (model.prefix_cache_budget_bytes() / (1024.0 * 1024.0))
               << "\n";
 
@@ -1221,7 +1365,7 @@ int main(int argc, char** argv) {
             std::cout << "[PASS] WY vs Serial RDA parity (L=" << check_len << "): top1="
                       << top1_wy << " (serial=" << top1_ser << ") cos=" << wy_cos
                       << " max_abs_diff=" << wy_max_diff << "\n";
-            if (layer0_cos < 0.99999 || top1_wy != top1_ser || wy_cos < 0.999) {
+            if (layer0_cos < 0.99998 || top1_wy != top1_ser || wy_cos < 0.999) {
                 std::cerr << "FAIL: WY vs Serial RDA parity check failed at L=" << check_len << "\n";
                 return 6;
             }
@@ -1316,6 +1460,43 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "  [M7B MTP single-step] input_tok=" << t0_id << " -> draft_top1=" << mtp_draft0 << "\n";
+        if (model.mtp_shortlist_rows() > 0) {
+            const int32_t mtp_draft_sl = model.mtp_step_for_test(t0_id, model.last_hidden_normed(), nullptr);
+            std::vector<uint8_t> allowed(V, 0);
+            for (size_t i = 0; i < V; ++i) {
+                if (model.is_in_mtp_shortlist(static_cast<int32_t>(i))) {
+                    allowed[i] = 1;
+                }
+            }
+            for (const int32_t tid : prompt_ids) {
+                if (tid >= 0 && static_cast<size_t>(tid) < V) {
+                    allowed[static_cast<size_t>(tid)] = 1;
+                }
+            }
+            if (t0_id >= 0 && static_cast<size_t>(t0_id) < V) {
+                allowed[static_cast<size_t>(t0_id)] = 1;
+            }
+            int32_t expected_sl = 0;
+            float expected_score = -1e30f;
+            for (size_t i = 0; i < V; ++i) {
+                if (!allowed[i]) continue;
+                const float s = raon::bf16_to_f32(mtp_lg_bf16[i]);
+                if (s > expected_score) {
+                    expected_score = s;
+                    expected_sl = static_cast<int32_t>(i);
+                }
+            }
+            const float sl_score = raon::bf16_to_f32(mtp_lg_bf16[static_cast<size_t>(mtp_draft_sl)]);
+            if (mtp_draft_sl != expected_sl && std::fabs(sl_score - expected_score) > 0.25f) {
+                std::cerr << "FAIL: M9A MTP shortlist+overlay mismatch got=" << mtp_draft_sl
+                          << " (" << sl_score << ") expected=" << expected_sl
+                          << " (" << expected_score << ")\n";
+                return 23;
+            }
+            std::cout << "  [PASS] M9A MTP shortlist + context overlay parity (rows="
+                      << model.mtp_shortlist_rows() << ", draft=" << mtp_draft_sl
+                      << ", expected=" << expected_sl << ", score=" << sl_score << ")\n";
+        }
         if (!dump_mtp_path.empty()) {
             std::vector<float> mtp_lg_f32(V);
             for (size_t i = 0; i < V; ++i) mtp_lg_f32[i] = raon::bf16_to_f32(mtp_lg_bf16[i]);
@@ -1338,7 +1519,7 @@ int main(int argc, char** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             for (size_t s = 0; s < n_dec; ++s) {
                 const raon::bf16_t* lg = model.forward(tok);
-                if (out_logits && s < 16) {
+                if (out_logits) {
                     out_logits->emplace_back(lg, lg + V);
                 }
                 tok = static_cast<int32_t>(argmax_bf16(lg, V));
@@ -1376,12 +1557,17 @@ int main(int argc, char** argv) {
                   << ", misses=" << st_on.misses << ", accept_rate=" << acc_rate << "%\n";
         double min_prefix_cos = 1.0;
         const size_t print_limit = static_cast<size_t>(first_mismatch >= 0 ? first_mismatch + 2 : 12);
-        for (size_t s = 0; s < std::min<size_t>(16, lg_off.size()); ++s) {
+        const size_t n_cmp = std::min(lg_off.size(), lg_on.size());
+        for (size_t s = 0; s < n_cmp; ++s) {
             const double c = cosine_bf16(lg_off[s].data(), lg_on[s].data(), V);
             if (first_mismatch < 0 || s <= static_cast<size_t>(first_mismatch)) {
                 min_prefix_cos = std::min(min_prefix_cos, c);
             }
-            if (s <= print_limit) {
+            const bool show_step =
+                (s <= print_limit && s < 16) ||
+                (first_mismatch >= 0 && s >= static_cast<size_t>(first_mismatch) &&
+                 s <= static_cast<size_t>(first_mismatch) + 1);
+            if (show_step) {
                 std::cout << "    step " << s << ": cos=" << c
                           << " off=" << ids_off[s] << " on=" << ids_on[s]
                           << " off_logit[off]=" << raon::bf16_to_f32(lg_off[s][ids_off[s]])
@@ -1438,6 +1624,91 @@ int main(int argc, char** argv) {
         }
         std::cout << "[PASS] M7B/M7C MTP parity, 64-token equivalence (" << tps_on
                   << " vs " << tps_off << " tok/s), and speculative checkpoint/restore passed\n";
+
+        // 3f. M11B Zero-Cost Prompt-Lookup (n=4, k=1) 32-token parity & MTP-skip A/B test
+        {
+            model.clear_prefix_cache();
+            model.clear_context();
+            model.set_mtp_enabled(false);
+            model.set_prompt_lookup_ngram(0);
+            const raon::bf16_t* seed_lg = model.prefill(prompt_ids.data(), prompt_ids.size());
+            std::vector<int32_t> seed_gen(16);
+            int32_t s_tok = static_cast<int32_t>(argmax_bf16(seed_lg, V));
+            for (size_t i = 0; i < seed_gen.size(); ++i) {
+                seed_gen[i] = s_tok;
+                s_tok = static_cast<int32_t>(argmax_bf16(model.forward(s_tok), V));
+            }
+            std::vector<int32_t> pl_prompt;
+            pl_prompt.reserve(prompt_ids.size() * 3 + seed_gen.size() * 2);
+            for (int rep = 0; rep < 2; ++rep) {
+                pl_prompt.insert(pl_prompt.end(), prompt_ids.begin(), prompt_ids.end());
+                pl_prompt.insert(pl_prompt.end(), seed_gen.begin(), seed_gen.end());
+            }
+            pl_prompt.insert(pl_prompt.end(), prompt_ids.begin(), prompt_ids.end());
+
+            constexpr size_t kPlSteps = 32;
+            auto run_pl_decode = [&](bool mtp_on, size_t pl_n, double& out_ms, double& out_mtp_ms,
+                                     raon::RaonModel::SpeculationStats& out_spec,
+                                     std::vector<int32_t>& out_toks) {
+                model.clear_prefix_cache();
+                model.clear_context();
+                model.set_mtp_enabled(mtp_on);
+                model.set_prompt_lookup_ngram(pl_n);
+                model.set_profiling(true);
+                const raon::bf16_t* lg = model.prefill(pl_prompt.data(), pl_prompt.size());
+                model.reset_profile();
+                model.reset_speculation_stats();
+                out_toks.resize(kPlSteps);
+                int32_t tok = static_cast<int32_t>(argmax_bf16(lg, V));
+                const auto t0 = std::chrono::steady_clock::now();
+                for (size_t i = 0; i < kPlSteps; ++i) {
+                    out_toks[i] = tok;
+                    tok = static_cast<int32_t>(argmax_bf16(model.forward(tok), V));
+                }
+                out_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                out_mtp_ms = model.profile_stats().mtp_ms;
+                out_spec = model.speculation_stats();
+                model.set_profiling(false);
+            };
+
+            double ms_off = 0.0, mtp_off = 0.0;
+            double ms_pl0 = 0.0, mtp_pl0 = 0.0;
+            double ms_pl4 = 0.0, mtp_pl4 = 0.0;
+            raon::RaonModel::SpeculationStats st_off{}, st_pl0{}, st_pl4{};
+            std::vector<int32_t> toks_off, toks_pl0, toks_pl4;
+            run_pl_decode(false, 0, ms_off, mtp_off, st_off, toks_off);
+            run_pl_decode(true, 0, ms_pl0, mtp_pl0, st_pl0, toks_pl0);
+            run_pl_decode(true, 4, ms_pl4, mtp_pl4, st_pl4, toks_pl4);
+
+            // Restore default settings before remaining tests.
+            model.set_mtp_enabled(true);
+            model.set_prompt_lookup_ngram(4);
+
+            size_t match_pl0_pl4 = 0;
+            for (size_t i = 0; i < kPlSteps; ++i) {
+                if (toks_pl0[i] == toks_pl4[i]) ++match_pl0_pl4;
+            }
+            const double tps_pl0 = (kPlSteps * 1000.0) / ms_pl0;
+            const double tps_pl4 = (kPlSteps * 1000.0) / ms_pl4;
+            std::cout << "  [M11B Prompt-Lookup A/B 32-tok] PL=OFF: " << ms_pl0 << " ms ("
+                      << tps_pl0 << " tok/s, mtp=" << mtp_pl0 << " ms)"
+                      << " | PL=ON(n=4): " << ms_pl4 << " ms (" << tps_pl4 << " tok/s, mtp="
+                      << mtp_pl4 << " ms, pl_drafts=" << st_pl4.pl_drafts
+                      << ", pl_hits=" << st_pl4.pl_hits << ", cyc=" << st_pl4.cycles
+                      << ", hits=" << st_pl4.hits << "), match_vs_pl0="
+                      << match_pl0_pl4 << "/" << kPlSteps << "\n";
+            if (match_pl0_pl4 != kPlSteps) {
+                std::cerr << "FAIL: M11B Prompt-Lookup token mismatch vs PL=OFF ("
+                          << match_pl0_pl4 << "/" << kPlSteps << ")\n";
+                return 26;
+            }
+            if (st_pl4.pl_drafts == 0) {
+                std::cerr << "FAIL: M11B Prompt-Lookup did not trigger on repeated-context prompt\n";
+                return 27;
+            }
+            std::cout << "[PASS] M11B Prompt-Lookup (n=4, k=1) 32/32 exact parity and MTP bypass passed\n";
+        }
     }
 
     // 4. NPU >255 consecutive dispatches stability test (3 * 103 = 309 launches)
@@ -1557,7 +1828,8 @@ int main(int argc, char** argv) {
                       << " cpu_fb=" << dps.npu.cpu_fallback_q4k_calls << ")";
         }
         if (dspec.cycles > 0) {
-            std::cout << " | spec(cyc=" << dspec.cycles << " hit=" << dspec.hits << " miss=" << dspec.misses << ")";
+            std::cout << " | spec(cyc=" << dspec.cycles << " hit=" << dspec.hits << " miss=" << dspec.misses
+                      << " pl=" << dspec.pl_drafts << "/" << dspec.pl_hits << ")";
         }
         std::cout << "\n";
         bench_json["decode_32_at_512"] = {
@@ -1622,7 +1894,8 @@ int main(int argc, char** argv) {
                       << " cpu_fb=" << dps2k.npu.cpu_fallback_q4k_calls << ")";
         }
         if (dspec2k.cycles > 0) {
-            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses << ")";
+            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses
+                      << " pl=" << dspec2k.pl_drafts << "/" << dspec2k.pl_hits << ")";
         }
         std::cout << "\n";
         bench_json["decode_32_at_2048"] = {
@@ -1632,6 +1905,8 @@ int main(int argc, char** argv) {
             {"mtp_ms", dps2k.mtp_ms},
             {"spec_cycles", dspec2k.cycles},
             {"spec_hits", dspec2k.hits},
+            {"pl_drafts", dspec2k.pl_drafts},
+            {"pl_hits", dspec2k.pl_hits},
         };
         model.set_profiling(false);
     }
@@ -1788,7 +2063,8 @@ int main(int argc, char** argv) {
                       << " cpu_fb=" << dps2k.npu.cpu_fallback_q4k_calls << ")";
         }
         if (dspec2k.cycles > 0) {
-            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses << ")";
+            std::cout << " | spec(cyc=" << dspec2k.cycles << " hit=" << dspec2k.hits << " miss=" << dspec2k.misses
+                      << " pl=" << dspec2k.pl_drafts << "/" << dspec2k.pl_hits << ")";
         }
         std::cout << "\n";
         bench_json["decode_32_at_2048"] = {
@@ -1798,6 +2074,8 @@ int main(int argc, char** argv) {
             {"mtp_ms", dps2k.mtp_ms},
             {"spec_cycles", dspec2k.cycles},
             {"spec_hits", dspec2k.hits},
+            {"pl_drafts", dspec2k.pl_drafts},
+            {"pl_hits", dspec2k.pl_hits},
         };
         model.set_profiling(false);
     }

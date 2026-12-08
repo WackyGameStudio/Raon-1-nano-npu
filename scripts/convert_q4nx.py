@@ -22,6 +22,7 @@ from q4nx_packing import (
     ROWS,
     quantize_and_pack_q4k_npu,
     quantize_and_pack_q8_npu,
+    quantize_q4_rowmajor,
     quantize_q8_rowmajor,
 )
 
@@ -83,6 +84,12 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, default=Path("models/Raon-1-nano"))
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/Raon-1-nano-NPU2"))
     parser.add_argument("--lm-head-quant", choices=["q8_0", "q4_k"], default="q8_0")
+    parser.add_argument(
+        "--ple-quant",
+        choices=["q8_0", "q4_0"],
+        default="q8_0",
+        help="Quantization format for model.per_layer_inputs.table (q4_0 saves ~900 MB).",
+    )
     parser.add_argument("--include-mtp", action="store_true", help="Pack model.layers.24.* MTP weights into Q4NX.")
     parser.add_argument("--mtp-weights", type=Path, default=None, help="Path to mtp/model.safetensors.")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
@@ -98,7 +105,7 @@ def main() -> int:
         if args.device == "auto"
         else args.device
     )
-    print(f"Converting {model_dir} -> {out_dir} (lm_head={args.lm_head_quant}, device={device})")
+    print(f"Converting {model_dir} -> {out_dir} (lm_head={args.lm_head_quant}, ple={args.ple_quant}, device={device})")
 
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     index = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
@@ -181,7 +188,10 @@ def main() -> int:
         del embed_w
 
         ple_table = loader.get("model.per_layer_inputs.table")
-        ple_q, ple_s = quantize_q8_rowmajor(ple_table, scale_factor=ple_factor, device=device)
+        if args.ple_quant == "q4_0":
+            ple_q, ple_s = quantize_q4_rowmajor(ple_table, scale_factor=ple_factor, device=device)
+        else:
+            ple_q, ple_s = quantize_q8_rowmajor(ple_table, scale_factor=ple_factor, device=device)
         put("model.per_layer_inputs.table", ple_q)
         put("model.per_layer_inputs.table.scale", ple_s)
         del ple_table
@@ -307,6 +317,7 @@ def main() -> int:
         "q4k_block_bytes": str(Q4K_BLOCK_BYTES),
         "q8_block_bytes": str(Q8_BLOCK_BYTES),
         "lm_head_quant": args.lm_head_quant,
+        "ple_quant": args.ple_quant,
         "has_mtp": "1" if args.include_mtp else "0",
         "ple_table_scale_factor": str(ple_factor),
         "mla_in_pad_rows": "64",

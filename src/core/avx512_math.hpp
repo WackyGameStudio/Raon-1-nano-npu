@@ -3,9 +3,63 @@
 #include "bf16_math.hpp"
 
 #if defined(__AVX512F__)
+#include <cstdlib>
 #include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace raon {
+
+struct Zen5CpuFeatures {
+    bool avx512_vnni = false;
+    bool avx512_bf16 = false;
+};
+
+namespace detail {
+
+inline Zen5CpuFeatures detect_zen5_cpu_features() noexcept {
+    Zen5CpuFeatures f{};
+    if (const char* dis = std::getenv("RAON_DISABLE_ZEN5_ISA")) {
+        if (dis[0] == '1' || dis[0] == 't' || dis[0] == 'T') {
+            return f;
+        }
+    }
+#if defined(_MSC_VER)
+    int regs[4]{};
+    __cpuidex(regs, 1, 0);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    if (!osxsave) return f;
+    const unsigned __int64 xcr0 = _xgetbv(0);
+    if ((xcr0 & 0xE6u) != 0xE6u) return f;
+    __cpuidex(regs, 0, 0);
+    const int max_leaf = regs[0];
+    if (max_leaf >= 7) {
+        __cpuidex(regs, 7, 0);
+        f.avx512_vnni = (regs[2] & (1 << 11)) != 0;
+        if (regs[0] >= 1) {
+            __cpuidex(regs, 7, 1);
+            f.avx512_bf16 = (regs[0] & (1 << 5)) != 0;
+        }
+    }
+#elif defined(__AVX512VNNI__) || defined(__AVX512BF16__)
+    #ifdef __AVX512VNNI__
+    f.avx512_vnni = true;
+    #endif
+    #ifdef __AVX512BF16__
+    f.avx512_bf16 = true;
+    #endif
+#endif
+    return f;
+}
+
+inline const Zen5CpuFeatures g_zen5_cpu_features = detect_zen5_cpu_features();
+
+}  // namespace detail
+
+inline const Zen5CpuFeatures& zen5_cpu_features() noexcept {
+    return detail::g_zen5_cpu_features;
+}
 
 inline __m512 load_bf16_16_as_f32_v(const bf16_t* p) noexcept {
     const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -19,11 +73,43 @@ inline __m512 load_i8_16_as_f32_v(const int8_t* p) noexcept {
 }
 
 inline __m256i pack_f32_16_to_bf16_rne_v(__m512 v) noexcept {
+#if defined(_MSC_VER) || defined(__AVX512BF16__)
+    if (zen5_cpu_features().avx512_bf16) {
+        return static_cast<__m256i>(_mm512_cvtneps_pbh(v));
+    }
+#endif
     const __m512i u = _mm512_castps_si512(v);
     const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
     const __m512i rounded = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
     return _mm512_cvtepi32_epi16(_mm512_srli_epi32(rounded, 16));
 }
+
+inline __m512i pack_f32_32_to_bf16_rne_v(__m512 lo, __m512 hi) noexcept {
+#if defined(_MSC_VER) || defined(__AVX512BF16__)
+    if (zen5_cpu_features().avx512_bf16) {
+        return static_cast<__m512i>(_mm512_cvtne2ps_pbh(hi, lo));
+    }
+#endif
+    const __m256i h_lo = pack_f32_16_to_bf16_rne_v(lo);
+    const __m256i h_hi = pack_f32_16_to_bf16_rne_v(hi);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(h_lo), h_hi, 1);
+}
+
+#if defined(_MSC_VER) || defined(__AVX512BF16__)
+inline __m512 dpbf16_32_v(__m512 acc, __m512i a_bf16_32, __m512i b_bf16_32) noexcept {
+    return _mm512_dpbf16_ps(
+        acc,
+        reinterpret_cast<__m512bh&>(a_bf16_32),
+        reinterpret_cast<__m512bh&>(b_bf16_32));
+}
+
+inline __m512 dpbf16_32_v(__m512 acc, const bf16_t* a, const bf16_t* b) noexcept {
+    return dpbf16_32_v(
+        acc,
+        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(a)),
+        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b)));
+}
+#endif
 
 inline __m512 round_f32_16_bf16_v(__m512 v) noexcept {
     const __m512i u = _mm512_castps_si512(v);

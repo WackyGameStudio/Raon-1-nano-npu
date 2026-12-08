@@ -216,6 +216,63 @@ def quantize_q8_rowmajor(
     return q_all.reshape(orig_shape), s_all.reshape(*orig_shape[:-1], K // GROUP)
 
 
+def quantize_q4_rowmajor(
+    weight: torch.Tensor,
+    scale_factor: float = 1.0,
+    chunk_rows: int = 8192,
+    device: str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[..., K]` tensor to row-major symmetric Q4_0 (`uint8 [..., K//2]`, `bfloat16 [..., K//32]`).
+
+    Uses split-half nibble packing per 32-element group (bytes 0..15 hold elements 0..15 in low nibble
+    and elements 16..31 in high nibble, biased by +8 so nibble value 8 represents 0).
+    """
+    orig_shape = tuple(weight.shape)
+    K = orig_shape[-1]
+    assert K % GROUP == 0, f"Last dim {K} must be divisible by {GROUP}"
+    flat = weight.reshape(-1, K)
+    total_rows = flat.shape[0]
+    half_g = GROUP // 2
+    sf = float(scale_factor)
+
+    q_parts = []
+    s_parts = []
+    with torch.no_grad():
+        for start in range(0, total_rows, chunk_rows):
+            end = min(start + chunk_rows, total_rows)
+            n_sub = end - start
+            x = flat[start:end].to(device=device, dtype=torch.float32).reshape(n_sub, K // GROUP, GROUP)
+            d = x.abs().amax(dim=-1) / 7.0
+            inv = torch.where(d > 0, 1.0 / torch.clamp(d, min=1e-30), 0.0)
+            q = torch.clamp(torch.round(x * inv.unsqueeze(-1)), -7.0, 7.0)
+            err = ((q * d.unsqueeze(-1) - x) ** 2).sum(dim=-1)
+
+            for _ in range(2):
+                qq = (q * q).sum(dim=-1)
+                qx = (q * x).sum(dim=-1)
+                d2 = torch.where(qq > 0, torch.abs(qx) / torch.clamp(qq, min=1e-30), d)
+                inv2 = torch.where(d2 > 0, 1.0 / torch.clamp(d2, min=1e-30), 0.0)
+                q2 = torch.clamp(torch.round(x * inv2.unsqueeze(-1)), -7.0, 7.0)
+                e2 = ((q2 * d2.unsqueeze(-1) - x) ** 2).sum(dim=-1)
+                better = e2 < err
+                d = torch.where(better, d2, d)
+                q = torch.where(better.unsqueeze(-1), q2, q)
+                err = torch.where(better, e2, err)
+
+            s_bf16 = (d * sf).to(torch.bfloat16)
+            d_eff = s_bf16.to(torch.float32) / sf
+            inv_eff = torch.where(d_eff > 0, 1.0 / torch.clamp(d_eff, min=1e-30), 0.0)
+            q_final = torch.clamp(torch.round(x * inv_eff.unsqueeze(-1)), -7.0, 7.0)
+            q_u8 = (q_final + 8.0).to(torch.uint8).reshape(n_sub, K // GROUP, 2, half_g)
+            packed = (q_u8[..., 0, :] | (q_u8[..., 1, :] << 4)).reshape(n_sub, K // 2)
+            q_parts.append(packed.cpu())
+            s_parts.append(s_bf16.cpu())
+
+    q_all = torch.cat(q_parts, dim=0) if len(q_parts) > 1 else q_parts[0]
+    s_all = torch.cat(s_parts, dim=0) if len(s_parts) > 1 else s_parts[0]
+    return q_all.reshape(*orig_shape[:-1], K // 2), s_all.reshape(*orig_shape[:-1], K // GROUP)
+
+
 # ---------------------------------------------------------------------------
 # Independent NumPy Decoders (for verification & simulated execution)
 # ---------------------------------------------------------------------------
@@ -276,6 +333,23 @@ def decode_q8_rowmajor(q: np.ndarray, scale: np.ndarray, scale_factor: float = 1
     return (q_grp * s).reshape(q.shape)
 
 
+def decode_q4_rowmajor(q: np.ndarray, scale_bf16: np.ndarray, scale_factor: float = 1.0) -> np.ndarray:
+    """Decode row-major Q4_0 `(uint8 [..., K//2], bf16 [..., K//32])` to FP32 `[..., K]`."""
+    K = q.shape[-1] * 2
+    half_g = GROUP // 2
+    b = q.reshape(*q.shape[:-1], K // GROUP, half_g)
+    lo = (b & 0x0F).astype(np.float32) - 8.0
+    hi = (b >> 4).astype(np.float32) - 8.0
+    q_grp = np.concatenate([lo, hi], axis=-1)
+    if scale_bf16.dtype == np.uint16 or scale_bf16.dtype.name == "bfloat16":
+        raw_u16 = scale_bf16.view(np.uint16)
+        s_f32 = (raw_u16.astype(np.uint32) << 16).view(np.float32)
+    else:
+        s_f32 = scale_bf16.astype(np.float32)
+    s = (s_f32 / np.float32(scale_factor))[..., None]
+    return (q_grp * s).reshape(*q.shape[:-1], K)
+
+
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     a64 = a.astype(np.float64).ravel()
     b64 = b.astype(np.float64).ravel()
@@ -304,9 +378,15 @@ def main() -> int:
         cos_rm = _cosine(dec_rm, w_np)
         assert cos_rm >= 0.9999, (shape, cos_rm)
 
+        q4_rm, s4_rm = quantize_q4_rowmajor(w, scale_factor=16.0, device=dev)
+        dec_q4 = decode_q4_rowmajor(q4_rm.numpy(), s4_rm.view(torch.uint16).numpy(), scale_factor=16.0)
+        cos_q4 = _cosine(dec_q4, w_np)
+        assert q4_rm.shape == (shape[0], shape[1] // 2) and s4_rm.shape == (shape[0], shape[1] // GROUP)
+        assert cos_q4 >= 0.995, (shape, cos_q4)
+
         print(
             f"[PASS] shape={shape} device={dev} | "
-            f"Q4_K cos={cos_q4k:.6f} | Q8_NPU cos={cos_q8:.6f} | Q8_RM(x16) cos={cos_rm:.6f}"
+            f"Q4_K cos={cos_q4k:.6f} | Q8_NPU cos={cos_q8:.6f} | Q8_RM(x16) cos={cos_rm:.6f} | Q4_RM(x16) cos={cos_q4:.6f}"
         )
     return 0
 

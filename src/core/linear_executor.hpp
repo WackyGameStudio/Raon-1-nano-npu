@@ -18,6 +18,18 @@ struct NpuTimingStats {
     double d2h_ms = 0.0;
 };
 
+struct NpuAsyncHandle {
+    uint64_t token = 0;
+    bool pending() const noexcept { return token != 0; }
+};
+
+struct MlaPrefillWindowDesc {
+    const bf16_t* kv_exp_win = nullptr;
+    const bf16_t* k_pe_win = nullptr;
+    size_t win_start = 0;
+    size_t win_len = 0;
+};
+
 /// Runtime-neutral linear algebra interface.
 /// Phase 2A implements CpuAvx512LinearExecutor; Phase 2B swaps large projections
 /// to XrtNpuLinearExecutor / HrxLinearExecutor behind this boundary.
@@ -27,6 +39,9 @@ public:
 
     /// Optional hook to pre-pack / upload Q4_K weight buffers to device memory.
     virtual void prepare_q4k_weight(const Q4KView& /*w*/) {}
+
+    /// Optional hook to pre-pack / upload Q4_K decode-only weights (e.g., MTP shortlist lm_head) without prefill mm buffers.
+    virtual void prepare_q4k_decode_only_weight(const Q4KView& /*w*/) {}
 
     /// Optional hook to pre-pack / upload Q8_NPU weight buffers (e.g., lm_head) to device memory.
     virtual void prepare_q8_npu_weight(const Q8NpuView& /*w*/) {}
@@ -57,11 +72,39 @@ public:
     virtual void linear_q4k_decode_mlp_m2(
         const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y);
 
+    /// Async-start variants for CPU<->NPU overlap (`M = 1, 2` decode). If `handle.pending()` is true,
+    /// caller MUST call `wait_async(handle)` before reading `y`. Default falls back to synchronous call.
+    virtual NpuAsyncHandle start_linear_q4k(
+        const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) {
+        linear_q4k(x, w, y, m_tokens);
+        return {};
+    }
+
+    virtual NpuAsyncHandle start_linear_q4k_decode_mlp(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) {
+        linear_q4k_decode_mlp(x, gate_up, down, y);
+        return {};
+    }
+
+    virtual NpuAsyncHandle start_linear_q4k_decode_mlp_m2(
+        const bf16_t* x, const Q4KView& gate_up, const Q4KView& down, bf16_t* y) {
+        linear_q4k_decode_mlp_m2(x, gate_up, down, y);
+        return {};
+    }
+
+    virtual void wait_async(NpuAsyncHandle /*handle*/) {}
+
     /// True if custom NPU MLA prefill attention kernel is active.
     virtual bool is_mla_prefill_npu_active() const noexcept { return false; }
 
     /// True if fused NPU Absorbed MLA decode (`mode == 3` in `raon_decode_gemv.xclbin`) is active.
     virtual bool is_mla_decode_npu_active() const noexcept { return false; }
+
+    /// True if single-context control-packet switching is active for prefill (`mm <-> mla`).
+    virtual bool is_prefill_switch_active() const noexcept { return false; }
+
+    /// True if Split-ELF control-packet switching is active for decode (`dec_q4k <-> dec_mla`).
+    virtual bool is_decode_split_switch_active() const noexcept { return false; }
 
     /// Minimum `kv_len` to offload Absorbed MLA decode to NPU (`0` = disabled).
     virtual size_t mla_decode_min_kv() const noexcept { return 0; }
@@ -88,6 +131,23 @@ public:
         float /*softmax_scale*/,
         float* /*attn_lat_32x512_out*/) {
         return false;
+    }
+
+    /// Single-dispatch M=2 shared-KV Absorbed MLA decode attention on NPU.
+    virtual bool mla_decode_attention_m2(
+        size_t mla_layer_idx,
+        const bf16_t* q_full_0_32x576,
+        const bf16_t* q_full_1_32x576,
+        const bf16_t* cache_base,
+        size_t kv_len0,
+        size_t kv_len1,
+        float softmax_scale,
+        float* attn_lat_0_32x512_out,
+        float* attn_lat_1_32x512_out) {
+        return mla_decode_attention(
+                   mla_layer_idx, q_full_0_32x576, cache_base, kv_len0, softmax_scale, attn_lat_0_32x512_out) &&
+               mla_decode_attention(
+                   mla_layer_idx, q_full_1_32x576, cache_base, kv_len1, softmax_scale, attn_lat_1_32x512_out);
     }
 
     /// Minimum `Q4_K` matrix size (bytes) offloaded at `M = 1` decode (`0` = all sizes).
@@ -133,6 +193,42 @@ public:
         return false;
     }
 
+    /// Pipelined multi-window Split-KV unabsorbed MLA prefill (overlaps H2D/pack & D2H/softmax merge
+    /// across windows on double-buffered BOs). Default implementation calls `mla_prefill_window` sequentially.
+    virtual bool mla_prefill_windows_pipelined(
+        const bf16_t* q_tok_major,
+        const MlaPrefillWindowDesc* windows,
+        size_t num_windows,
+        size_t latent_width,
+        size_t ctx_start,
+        size_t t_tokens,
+        float softmax_scale,
+        bool reuse_packed_q_first,
+        float* y_acc_tok_major,
+        float* m_acc_tok_major,
+        float* l_acc_tok_major) {
+        for (size_t i = 0; i < num_windows; ++i) {
+            const bool reuse_q = (i > 0) || reuse_packed_q_first;
+            if (!mla_prefill_window(
+                    q_tok_major,
+                    windows[i].kv_exp_win,
+                    windows[i].k_pe_win,
+                    latent_width,
+                    ctx_start,
+                    t_tokens,
+                    windows[i].win_start,
+                    windows[i].win_len,
+                    softmax_scale,
+                    reuse_q,
+                    y_acc_tok_major,
+                    m_acc_tok_major,
+                    l_acc_tok_major)) {
+                return false;
+            }
+        }
+        return num_windows > 0;
+    }
+
     /// Total number of NPU kernel dispatches executed so far.
     virtual uint64_t npu_dispatch_count() const noexcept { return 0; }
 
@@ -146,6 +242,10 @@ public:
     virtual void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) = 0;
 
+    /// M=2 Q4_K linear writing token 0 to `y0` and token 1 to `y1` directly (avoids contiguous 2*N copy).
+    virtual void linear_q4k_m2_split(
+        const bf16_t* x, const Q4KView& w, bf16_t* y0, bf16_t* y1);
+
     /// Optional hook to pre-pack fused Gate+Up SwiGLU Q4_K weights for NPU.
     virtual void prepare_q4k_swiglu_weight(const Q4KView& w) { prepare_q4k_weight(w); }
 
@@ -156,6 +256,13 @@ public:
     /// w holds [gate (rows/2); up (rows/2)], writes y[M, rows/2] in BF16.
     virtual void linear_q4k_swiglu(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens);
+
+    /// True if batched prefill MLP (`gate_up + SwiGLU -> down`) runs back-to-back via runlist on-device.
+    virtual bool supports_prefill_fused_mlp() const noexcept { return false; }
+
+    /// Batched prefill MLP: `y[M, N] = down @ (silu(gate) * up)` keeping intermediate `[M, I]` on-device.
+    virtual void linear_q4k_prefill_mlp(
+        const bf16_t* /*x*/, const Q4KView& /*gate_up*/, const Q4KView& /*down*/, bf16_t* /*y*/, size_t /*m_tokens*/) {}
 
     /// y[M, N] = x[M, K] @ W[N, K]^T, rounded to BF16.
     virtual void linear_q8_npu(
@@ -176,6 +283,9 @@ public:
 
     void linear_q4k(
         const bf16_t* x, const Q4KView& w, bf16_t* y, size_t m_tokens) override;
+
+    void linear_q4k_m2_split(
+        const bf16_t* x, const Q4KView& w, bf16_t* y0, bf16_t* y1) override;
 
     void linear_q8_npu(
         const bf16_t* x, const Q8NpuView& w, bf16_t* y, size_t m_tokens) override;

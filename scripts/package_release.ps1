@@ -33,7 +33,13 @@ $RequiredBundleFiles = @(
     "catalog.json",
     "xclbins\raon_decode_gemv.xclbin",
     "xclbins\raon_mla_prefill.xclbin",
-    "xclbins\raon_lm_head_q8.xclbin"
+    "xclbins\raon_lm_head_q8.xclbin",
+    "xclbins\raon_prefill.switches"
+)
+
+$OptionalBundleFiles = @(
+    "xclbins\raon_decode_q4k.xclbin",
+    "xclbins\raon_decode_split.switches"
 )
 
 foreach ($RelPath in $RequiredBundleFiles) {
@@ -63,6 +69,12 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $StagingDir "xclbins") | Out-Null
     foreach ($RelPath in $RequiredBundleFiles) {
         Copy-Item -Path (Join-Path $BundleDir $RelPath) -Destination (Join-Path $StagingDir $RelPath) -Force
+    }
+    foreach ($RelPath in $OptionalBundleFiles) {
+        $OptSrc = Join-Path $BundleDir $RelPath
+        if (Test-Path $OptSrc) {
+            Copy-Item -Path $OptSrc -Destination (Join-Path $StagingDir $RelPath) -Force
+        }
     }
     Copy-Item -Path $RunServerScript -Destination (Join-Path $StagingDir "run_server.ps1") -Force
     Copy-Item -Path $LicenseFile -Destination (Join-Path $StagingDir "LICENSE") -Force

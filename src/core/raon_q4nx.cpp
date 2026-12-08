@@ -25,6 +25,7 @@ namespace {
 
 TensorDType parse_dtype(const std::string& s) {
     if (s == "I8") return TensorDType::kInt8;
+    if (s == "U8") return TensorDType::kUInt8;
     if (s == "BF16") return TensorDType::kBF16;
     if (s == "F32") return TensorDType::kFP32;
     throw std::runtime_error("Unsupported Q4NX tensor dtype: " + s);
@@ -33,6 +34,7 @@ TensorDType parse_dtype(const std::string& s) {
 size_t dtype_elem_size(TensorDType dt) {
     switch (dt) {
         case TensorDType::kInt8: return 1;
+        case TensorDType::kUInt8: return 1;
         case TensorDType::kBF16: return 2;
         case TensorDType::kFP32: return 4;
     }
@@ -240,6 +242,35 @@ Q8RowMajorView Q4NXReader::get_q8_rowmajor(const std::string& name) const {
     return {
         reinterpret_cast<const int8_t*>(q_entry.data),
         reinterpret_cast<const float*>(s_entry.data),
+        rows,
+        cols,
+    };
+}
+
+Q4RowMajorView Q4NXReader::get_q4_rowmajor(const std::string& name) const {
+    const auto& q_entry = get(name);
+    const auto& s_entry = get(name + ".scale");
+    if (q_entry.dtype != TensorDType::kUInt8 || s_entry.dtype != TensorDType::kBF16) {
+        throw std::runtime_error("Invalid row-major Q4_0 pair: " + name);
+    }
+    if (q_entry.shape.empty() || s_entry.shape.size() != q_entry.shape.size()) {
+        throw std::runtime_error("Invalid row-major Q4_0 shape: " + name);
+    }
+    const size_t q_cols = q_entry.shape.back();
+    const size_t cols = q_cols * 2;
+    if (cols == 0 || (cols % kQ4nxGroup) != 0 || s_entry.shape.back() != (cols / kQ4nxGroup)) {
+        throw std::runtime_error("Invalid row-major Q4_0 group alignment: " + name);
+    }
+    size_t rows = 1;
+    for (size_t i = 0; i + 1 < q_entry.shape.size(); ++i) {
+        if (q_entry.shape[i] != s_entry.shape[i]) {
+            throw std::runtime_error("Mismatched row-major Q4_0 row count: " + name);
+        }
+        rows *= q_entry.shape[i];
+    }
+    return {
+        q_entry.data,
+        reinterpret_cast<const bf16_t*>(s_entry.data),
         rows,
         cols,
     };

@@ -109,11 +109,20 @@ public:
         uint64_t cycles = 0;
         uint64_t hits = 0;
         uint64_t misses = 0;
+        uint64_t pl_drafts = 0;
+        uint64_t pl_hits = 0;
     };
 
     bool has_mtp() const noexcept { return has_mtp_; }
     bool is_mtp_active() const noexcept { return has_mtp_ && mtp_enabled_ && !lm_head_is_q8_; }
     void set_mtp_enabled(bool enable) noexcept { mtp_enabled_ = enable; spec_.valid = false; }
+    size_t prompt_lookup_ngram() const noexcept { return pl_ngram_; }
+    void set_prompt_lookup_ngram(size_t n) noexcept;
+    size_t mtp_shortlist_rows() const noexcept {
+        return (mtp_shortlist_enabled_ && mtp_shortlist_q4k_.data) ? mtp_shortlist_q4k_.rows : 0;
+    }
+    void set_mtp_shortlist_enabled(bool enable) noexcept { mtp_shortlist_enabled_ = enable; }
+    bool is_in_mtp_shortlist(int32_t token_id) const noexcept;
     SpeculationStats speculation_stats() const noexcept { return spec_stats_; }
     void reset_speculation_stats() noexcept { spec_stats_ = {}; }
 
@@ -215,6 +224,7 @@ private:
 
     struct SpeculationState {
         bool valid = false;
+        bool used_pl = false;
         int32_t draft_token = 0;
         std::vector<bf16_t> prev_hidden;
         std::vector<bf16_t> shadow_hidden;
@@ -282,13 +292,15 @@ private:
         size_t layer_idx,
         const bf16_t* branch_in,
         const bf16_t* rda_in_proj,
-        bf16_t* rda_out);
+        bf16_t* rda_out,
+        bool bw_precomputed = false);
 
     void run_rda_core_step_m2(
         size_t layer_idx,
         const bf16_t* branch_in_2,
         const bf16_t* rda_in_proj_2,
-        bf16_t* rda_out_2);
+        bf16_t* rda_out_2,
+        bool bw_precomputed = false);
 
     void run_rda_step(
         size_t layer_idx,
@@ -335,13 +347,20 @@ private:
         size_t mtp_pos_start,
         size_t count);
 
+    void init_mtp_shortlist();
+    void reset_mtp_ctx_extras() noexcept;
+    void refresh_mtp_ctx_extras();
+    int32_t mtp_shortlist_local_to_vocab(size_t local_idx) const noexcept;
+
+    bool try_prompt_lookup_draft(int32_t cur_token, int32_t& out_draft) const noexcept;
+
     int32_t mtp_predict_next_token(
         int32_t cur_token,
         const bf16_t* prev_hidden_bf16,
         size_t mtp_pos,
         bf16_t* out_logits_opt = nullptr);
 
-    const bf16_t* step_2_tokens(int32_t tok0, int32_t tok1);
+    const bf16_t* step_2_tokens(int32_t tok0, int32_t tok1, bool draft_from_pl = false);
 
     void run_mhc_route_batch(
         const bf16_t* stream_batch,
@@ -410,6 +429,12 @@ private:
         const bf16_t* ple_proj_tok,
         float* per_layer_out);
 
+    void finish_ple_token(
+        const bf16_t* ple_proj_tok,
+        float* per_layer_out) noexcept;
+
+    void decode_ple_row(int32_t token_id, float* out_f32) const noexcept;
+
     const bf16_t* compute_final_logits(
         const bf16_t* stream_bf16,
         const LayerTraceCallback& trace);
@@ -428,7 +453,9 @@ private:
 
     // Model-level weights
     Q8RowMajorView embed_tokens_;
+    bool ple_table_is_q4_ = false;
     Q8RowMajorView ple_table_;
+    Q4RowMajorView ple_table_q4_;
     Q4KView ple_emb_proj_;
     BF16View ple_proj_norm_;
     BF16View final_norm_;
@@ -483,11 +510,28 @@ private:
     std::vector<bf16_t> mla_step_q_full_buf_;
     std::vector<float> mla_step_attn_lat_buf_;
     std::vector<float> mla_step_scores_buf_;
+    std::vector<float> mla_shared_q_abs_buf_;
+    std::vector<float> mla_shared_q_pe_buf_;
+    std::vector<float> mla_shared_part_m_buf_;
+    std::vector<float> mla_shared_part_l_buf_;
+    std::vector<float> mla_shared_part_y_buf_;
 
     // MTP (layer 24) + M=2 internal 1-token lookahead state
     bool has_mtp_ = false;
     bool mtp_enabled_ = true;
+    bool mtp_shortlist_enabled_ = true;
+    size_t pl_ngram_ = 4;
     MtpWeights mtp_;
+    std::vector<int8_t> mtp_shortlist_q4k_data_;
+    Q4KView mtp_shortlist_q4k_{};
+    size_t mtp_sl_band1_rows_ = 0;
+    size_t mtp_sl_band2_start_ = 0;
+    size_t mtp_sl_band2_rows_ = 0;
+    size_t mtp_sl_special_start_ = 0;
+    size_t mtp_sl_special_rows_ = 0;
+    std::vector<int32_t> mtp_ctx_extra_ids_;
+    std::vector<uint8_t> mtp_ctx_extra_seen_;
+    size_t mtp_ctx_extra_scanned_ = 0;
     std::vector<float> conv_states_shadow_;
     std::vector<float> rda_states_shadow_;
     std::vector<bf16_t> last_hidden_buf_;
@@ -516,7 +560,6 @@ private:
     std::vector<bf16_t> m2_mlp_gate_up_buf_;
     std::vector<bf16_t> m2_mlp_act_buf_;
     std::vector<bf16_t> m2_normed_buf_;
-    std::vector<bf16_t> m2_logits_buf_;
     std::vector<float> m2_mla_attn_lat_buf_;
     std::vector<bf16_t> m2_mla_q_abs_buf_;
     std::vector<float> m2_mhc_flat_buf_;
