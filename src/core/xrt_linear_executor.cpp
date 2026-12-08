@@ -3162,7 +3162,7 @@ bool XrtNpuLinearExecutor::benchmark_control_packet_switches(SwitchBenchResult& 
         auto last_pre_tp = clock::now();
         for (size_t cyc = 0; cyc < kStressCycles; ++cyc) {
             xrt::runlist rl = impl_->mm_ctx->create_runlist();
-            if (std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - last_pre_tp).count() > 600) {
+            if (std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - last_pre_tp).count() > 300) {
                 rl.add(sw_cold_mm);
             }
             rl.add(r_mm);
@@ -3389,7 +3389,7 @@ bool XrtNpuLinearExecutor::benchmark_control_packet_switches(SwitchBenchResult& 
         auto last_dec_tp = clock::now();
         for (size_t cyc = 0; cyc < kStressCycles; ++cyc) {
             xrt::runlist rl = dctx->create_runlist();
-            if (std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - last_dec_tp).count() > 600) {
+            if (std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - last_dec_tp).count() > 300) {
                 rl.add(sw_cold_dq);
             }
             rl.add(r_q);

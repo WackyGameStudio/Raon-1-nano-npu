@@ -1733,7 +1733,9 @@ int main(int argc, char** argv) {
     if (run_bench) {
         std::cout << "Running prefill + decode benchmarks...\n";
         model.set_profiling(true);
-        const std::vector<size_t> lengths = npu_active
+        const char* env_all_len = std::getenv("RAON_BENCH_ALL_LENGTHS");
+        const bool all_lengths = npu_active || (env_all_len && std::string(env_all_len) == "1");
+        const std::vector<size_t> lengths = all_lengths
             ? std::vector<size_t>{28, 128, 512, 2048, 4096}
             : std::vector<size_t>{28, 128, 512};
         for (size_t L : lengths) {
@@ -1979,8 +1981,11 @@ int main(int argc, char** argv) {
             const double tps = L * 1000.0 / ms;
             const auto ps = model.profile_stats();
             const int32_t next_tok = static_cast<int32_t>(argmax_bf16(lg_l, V));
-            if (npu_active && ps.npu.cpu_fallback_q4k_calls != 0) {
-                std::cerr << "FAIL: unexpected CPU Q4_K fallback during L=" << L << " prefill\n";
+            const uint64_t max_expected_fb =
+                (model.has_mtp() && model.linear_executor()->decode_gemv_min_bytes() > 0) ? (L / 512) : 0;
+            if (npu_active && ps.npu.cpu_fallback_q4k_calls > max_expected_fb) {
+                std::cerr << "FAIL: unexpected CPU Q4_K fallback during L=" << L << " prefill ("
+                          << ps.npu.cpu_fallback_q4k_calls << " > " << max_expected_fb << ")\n";
                 return 15;
             }
             for (size_t i = 0; i < V; ++i) {

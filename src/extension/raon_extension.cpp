@@ -25,7 +25,7 @@
 namespace {
 
 constexpr const char* kExtensionName = "raon1-nano-npu";
-constexpr const char* kExtensionVersion = "0.3.0";
+constexpr const char* kExtensionVersion = "0.4.0";
 constexpr const char* kFamily = "raon1_nano";
 constexpr const char* kBackend = "flm_npu";
 constexpr const char* kProvider = "raon1_nano_ext";
